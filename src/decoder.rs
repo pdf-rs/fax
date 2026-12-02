@@ -239,6 +239,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Group4Decoder<R> {
     }
     // when Complete::Complete is returned, there is no useful data in .transitions() or .line()
     pub fn advance(&mut self) -> Result<DecodeStatus, DecodeError<E>> {
+        self.current.clear();
         let mut transitions = Transitions::new(&self.reference);
         let mut a0 = 0;
         let mut color = Color::White;
@@ -272,11 +273,10 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Group4Decoder<R> {
                     let b1 = transitions
                         .next_color(a0, !color, start_of_row)
                         .unwrap_or(self.width);
-                    let a1_i32 = b1 as i32 + delta as i32;
-                    if a1_i32 < 0 || a1_i32 > self.width as i32 {
-                        break;
-                    }
-                    let a1 = a1_i32 as u32;
+                    let a1 = match b1.checked_add_signed(delta as i32) {
+                        Some(a1) if (start_of_row || a1 > a0) && a1 <= self.width => a1,
+                        _ => break,
+                    };
                     //debug!("transition to {:?} at {}", !color, a1);
                     // Canonical form: only store transitions strictly less
                     // than width. A transition at width is the implicit
@@ -482,5 +482,124 @@ mod tests {
                  (contains width={width}); transitions should all be < width"
             );
         }
+    }
+
+    #[test]
+    fn g4_vertical_width_across_i32_boundary_and_u32_max() {
+        use crate::{BitWriter, VecWriter};
+
+        // Cross the i32::MAX / 0x8000_0000 boundary in both directions:
+        // row 0 computes 0x8000_0000 + (-1) = 0x7fff_ffff (used to wrap to
+        // i32::MIN and panic on i32::MIN - 1), and row 1 computes
+        // 0x7fff_ffff + 1 = 0x8000_0000 (used to panic on i32::MAX + 1).
+        let width: u32 = 0x8000_0000;
+        let mut w = VecWriter::new();
+        w.write(mode::encode(Mode::Vertical(-1)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(1)).unwrap()).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+
+        let mut lines = Vec::new();
+        let ok = decode_g4(w.finish().into_iter(), width, Some(2), |line| {
+            lines.push(line.to_vec());
+        });
+        assert_eq!(ok, Some(()));
+        assert_eq!(lines, vec![vec![0x7fff_ffff], vec![]]);
+
+        // Exercise u32::MAX as well, including an out-of-range +1 step at u32::MAX.
+        let mut w = VecWriter::new();
+        w.write(mode::encode(Mode::Vertical(-3)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(3)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(1)).unwrap()).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+
+        let mut lines = Vec::new();
+        let ok = decode_g4(w.finish().into_iter(), u32::MAX, Some(3), |line| {
+            lines.push(line.to_vec());
+        });
+        assert_eq!(ok, Some(()));
+        assert_eq!(lines, vec![vec![u32::MAX - 3], vec![], vec![]]);
+    }
+
+    #[test]
+    fn g4_vertical_preserves_transitions_above_i32_max_width() {
+        use crate::{BitWriter, VecWriter};
+
+        // Previously `self.width as i32` was negative for widths >= 0x8000_0000,
+        // causing `a1_i32 > self.width as i32` to break on small coordinates.
+        let width: u32 = 0x8000_0010;
+        let mut w = VecWriter::new();
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        w.write(white::encode(4).unwrap()).unwrap();
+        w.write(black::encode(6).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(1)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(-1)).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+
+        let mut lines = Vec::new();
+        let ok = decode_g4(w.finish().into_iter(), width, Some(2), |line| {
+            lines.push(line.to_vec());
+        });
+        assert_eq!(ok, Some(()));
+        assert_eq!(lines, vec![vec![4, 10], vec![5, 9]]);
+    }
+
+    #[test]
+    fn g4_vertical_rejects_non_monotonic_transition() {
+        use crate::{BitWriter, VecWriter};
+
+        let width: u32 = 32;
+        let mut w = VecWriter::new();
+        // Row 0: reference transitions [2, 5, 11, 20]
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        w.write(white::encode(2).unwrap()).unwrap();
+        w.write(black::encode(3).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        w.write(white::encode(6).unwrap()).unwrap();
+        w.write(black::encode(9).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        // Row 1: Horizontal to a0 = 10 ([4, 10]), then VL(3) against b1 = 11 -> a1 = 8 < a0
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        w.write(white::encode(4).unwrap()).unwrap();
+        w.write(black::encode(6).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Vertical(-3)).unwrap()).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+
+        let mut lines = Vec::new();
+        let ok = decode_g4(w.finish().into_iter(), width, Some(2), |line| {
+            lines.push(line.to_vec());
+        });
+        assert_eq!(ok, Some(()));
+        assert_eq!(lines, vec![vec![2, 5, 11, 20], vec![4, 10]]);
+    }
+
+    #[test]
+    fn g4_advance_clears_partial_transitions_after_error() {
+        use crate::{BitWriter, Bits, VecWriter};
+
+        let mut w = VecWriter::new();
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        w.write(white::encode(3).unwrap()).unwrap();
+        w.write(black::encode(4).unwrap()).unwrap();
+        w.write(mode::encode(Mode::Extension).unwrap()).unwrap();
+        w.write(Bits { data: 0, len: 3 }).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+
+        let bytes = w.finish();
+        let mut dec =
+            Group4Decoder::new(bytes.into_iter().map(Ok::<u8, Infallible>), 32).unwrap();
+        assert!(matches!(dec.advance(), Err(DecodeError::Unsupported)));
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+        assert!(dec.transition().is_empty());
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
     }
 }
