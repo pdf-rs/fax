@@ -18,14 +18,14 @@ fuzz_target!(|data: &[u8]| {
     if data.len() < 3 {
         return;
     }
-    let width = u16::from_le_bytes([data[0], data[1]]).max(1).min(2000);
+    let width = u32::from(u16::from_le_bytes([data[0], data[1]])).clamp(1, 2000);
     let remaining = &data[2..];
 
     // Build transition list from fuzz input (monotonic, within [0, width))
-    let mut transitions: Vec<u16> = Vec::new();
-    let mut pos = 0u16;
+    let mut transitions: Vec<u32> = Vec::new();
+    let mut pos = 0u32;
     for &b in remaining {
-        let step = (b as u16).min(width.saturating_sub(1).saturating_sub(pos));
+        let step = u32::from(b).min(width.saturating_sub(1).saturating_sub(pos));
         if step == 0 {
             break;
         }
@@ -42,34 +42,29 @@ fuzz_target!(|data: &[u8]| {
     // Encode
     let writer = fax::VecWriter::new();
     let mut encoder = fax::encoder::Encoder::new(writer);
-    let _ = encoder.encode_line(input_pels.iter().copied(), width);
-    let encoded = match encoder.finish() {
-        Ok(w) => w.finish(),
-        Err(_) => return,
-    };
+    encoder
+        .encode_line(input_pels.iter().copied(), width)
+        .unwrap();
+    let encoded = encoder.finish().unwrap().finish();
 
     // Decode back
     let mut decoded_lines = Vec::new();
-    let _ = fax::decoder::decode_g4(encoded.into_iter(), width, Some(1), |line| {
+    fax::decoder::decode_g4(encoded.into_iter(), width, Some(1), |line| {
         decoded_lines.push(line.to_vec());
-    });
-
-    // Verify: decoded pels must match input pels (semantic equality).
-    if let Some(decoded) = decoded_lines.first() {
-        // Canonical form invariant: decoder output transitions must all be < width.
-        assert!(
-            decoded.iter().all(|&t| t < width),
-            "decoder produced non-canonical transition list {:?} at width={} \
-             (contains width sentinel); expected all transitions < width",
-            decoded,
-            width
-        );
-        let output_pels: Vec<_> = fax::decoder::pels(decoded, width).collect();
-        assert_eq!(
-            input_pels, output_pels,
-            "G4 roundtrip pels mismatch: width={}, input transitions={:?}, \
-             decoded transitions={:?}",
-            width, transitions, decoded
-        );
-    }
+    })
+    .expect("encoder output must decode");
+    assert_eq!(decoded_lines.len(), 1);
+    let decoded = &decoded_lines[0];
+    assert!(
+        decoded.iter().all(|&t| t < width),
+        "decoder produced non-canonical transitions {:?} at width {}",
+        decoded,
+        width
+    );
+    let output_pels: Vec<_> = fax::decoder::pels(decoded, width).collect();
+    assert_eq!(
+        input_pels, output_pels,
+        "G4 roundtrip differs at width {}, input transitions {:?}, decoded transitions {:?}",
+        width, transitions, decoded
+    );
 });
