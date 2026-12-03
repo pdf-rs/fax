@@ -20,7 +20,7 @@ where
     None
 }
 
-fn colored(current: Color, reader: &mut impl BitReader) -> Option<u32> {
+pub(crate) fn colored(current: Color, reader: &mut impl BitReader) -> Option<u32> {
     //debug!("{:?}", current);
     match current {
         Color::Black => with_markup(black::decode, reader),
@@ -140,7 +140,7 @@ impl<E: std::fmt::Debug, R: Iterator<Item = Result<u8, E>>> Group3Decoder<R> {
 /// We peek at 9 bits: if all zero, this is definitely fill+EOL or bare EOL
 /// (the EOL itself starts with 11 zeros). This handles any fill count
 /// without exceeding the 16-bit peek window.
-fn is_eol_ahead<E, R: Iterator<Item = Result<u8, E>>>(reader: &ByteReader<R>) -> bool {
+pub(crate) fn is_eol_ahead<E, R: Iterator<Item = Result<u8, E>>>(reader: &ByteReader<R>) -> bool {
     // 9 zero bits cannot be the start of any valid run-length code
     // (max leading zeros in any code is 7). Must be fill + EOL.
     // This also matches bare EOL (000000000001) since its first 9 bits are zero.
@@ -149,7 +149,7 @@ fn is_eol_ahead<E, R: Iterator<Item = Result<u8, E>>>(reader: &ByteReader<R>) ->
 
 /// Skip zero fill bits and consume the EOL marker (000000000001).
 /// Returns Err if no valid EOL is found.
-fn skip_to_eol<E: std::fmt::Debug, R: Iterator<Item = Result<u8, E>>>(
+pub(crate) fn skip_to_eol<E: std::fmt::Debug, R: Iterator<Item = Result<u8, E>>>(
     reader: &mut ByteReader<R>,
 ) -> Result<(), DecodeError<E>> {
     // Skip zero fill bits (used for byte alignment in Group3Options bit 2).
