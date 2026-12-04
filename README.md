@@ -41,26 +41,27 @@ Convert a row into whatever pixel format you need:
   helper, not deprecated) — e.g. map `Color::White => 255u8`, `Color::Black => 0u8`
   for 8-bit grayscale.
 
-**Bit polarity (`black_is_1`):** controls `pack_row` output bits only (never
-changes `transitions` or `pels`; packed output is always MSB-first regardless of
-compressed input `msb_first`):
-
-- `black_is_1 = false` (PDF default): `1` bit = white, `0` bit = black (matches
-  TIFF `PhotometricInterpretation = 1` / `BlackIsZero`).
-- `black_is_1 = true`: `1` bit = black, `0` bit = white (matches PBM `P4` and
-  TIFF `PhotometricInterpretation = 0` / `WhiteIsZero`).
+- **Bit polarity (`black_is_1`):** controls `pack_row` output bits only (never
+  changes `transitions` or `pels`; packed output is always MSB-first regardless of
+  compressed input `msb_first`):
+  - `black_is_1 = false` (`DecodeOptions::pdf` / `DecodeOptions::new` default):
+    `1` bit = white, `0` bit = black (matches PDF default and TIFF
+    `PhotometricInterpretation = 1` / `BlackIsZero`).
+  - `black_is_1 = true` (`DecodeOptions::tiff_*` default): `1` bit = black,
+    `0` bit = white (matches PBM `P4`, `libtiff` strip output, and TIFF
+    `PhotometricInterpretation = 0` / `WhiteIsZero`).
 
 ### Decode a TIFF CCITT strip (callback API)
 
 Use `fax::unified::decode` for an infallible byte iterator (slices, `Vec<u8>`)
 when you do not need `bytes_used()` or early abort. For height-delimited TIFF
-strips, pass each strip's actual row count (including a shorter final strip),
-disable `end_of_block`, and set `msb_first` from TIFF `FillOrder` (`1` or absent
-→ `true`, `2` → `false`):
+strips, use `DecodeOptions::tiff_group4` / `tiff_rle` / `tiff_group3` with each
+strip's actual row count (including a shorter final strip), and set `msb_first`
+from TIFF `FillOrder` (`1` or absent → `true`, `2` → `false`):
 
 ```rust
 use fax::decoder::pels;
-use fax::unified::{decode, DecodeOptions, EncodingMode};
+use fax::unified::{decode, DecodeOptions};
 use fax::Color;
 
 fn decode_tiff_g4_strip_gray8(
@@ -69,8 +70,7 @@ fn decode_tiff_g4_strip_gray8(
     strip_rows: u32,
     fill_order_lsb: bool,
 ) -> Vec<u8> {
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(strip_rows));
-    opts.end_of_block = false;
+    let mut opts = DecodeOptions::tiff_group4(width, strip_rows);
     opts.msb_first = !fill_order_lsb;
 
     let mut gray = Vec::new();
@@ -131,16 +131,18 @@ fn decode_pdf_ccitt(stream: &[u8], k: i32, columns: u32, rows: Option<u32>) -> V
 
 ### Format-to-options cheat sheet
 
-For all three TIFF compressions below, pass the strip's actual height as
-`Some(strip_rows)` and set `msb_first = fill_order != 2` (TIFF `FillOrder = 1`
-or absent is MSB-first; `2` is LSB-first).
+For all three TIFF constructors below, pass the strip's actual height as
+`strip_rows` and set `msb_first = fill_order != 2` (TIFF `FillOrder = 1` or
+absent is MSB-first; `2` is LSB-first). All three set `black_is_1 = true`
+(TIFF 6.0 / `libtiff` convention: CCITT white = `0`, black = `1`, matching
+`WhiteIsZero`), `end_of_block = false`, and `allow_eof = false`.
 
 | Format | Constructor & key options |
 |---|---|
 | PDF `CCITTFaxDecode` | `DecodeOptions::pdf(k, columns)` (`k` defaults to `0`, `columns` to `1728`); override `rows` (`None` if `/Rows = 0`), `end_of_line`, `rows_are_byte_aligned`, `end_of_block`, `black_is_1`, `damaged_rows_before_error` from `/DecodeParms` |
-| TIFF Compression 4 (Group 4) | `DecodeOptions::new(EncodingMode::Group4, w, Some(strip_rows))` + `end_of_block = false` |
-| TIFF Compression 2 (CCITT RLE) | `DecodeOptions::new(EncodingMode::Group3_1D, w, Some(strip_rows))` + `end_of_line = false`, `rows_are_byte_aligned = true` (each row padded to a byte boundary), `end_of_block = false` |
-| TIFF Compression 3 (Group 3) | `Group3_2D` if `T4Options` bit 0 (`& 1`) is set else `Group3_1D`; `end_of_line = true`, `rows_are_byte_aligned = (T4Options & 4) != 0` (bit 2 = `FILLBITS`: zero-padding before each EOL so EOL ends on a byte boundary), `end_of_block = false` |
+| TIFF Compression 4 (Group 4) | `DecodeOptions::tiff_group4(w, strip_rows)` |
+| TIFF Compression 2 (CCITT RLE) | `DecodeOptions::tiff_rle(w, strip_rows)` (1D, no EOLs, each row padded to a byte boundary) |
+| TIFF Compression 3 (Group 3) | `DecodeOptions::tiff_group3(w, strip_rows, t4_options)?` (tag 292, pass `0` when absent; bit 0 = 2D, bit 1 = uncompressed → `Error::Unsupported`, bit 2 = `FILLBITS` byte-aligned EOLs) |
 
 ### Termination rules (`end_of_block`, `rows`, `allow_eof`)
 
