@@ -20,6 +20,47 @@ where
     None
 }
 
+pub(crate) enum RunDecode {
+    Run(u32),
+    Eol,
+    Unsupported,
+    Unavailable,
+    Overflow,
+}
+
+pub(crate) fn colored_strict(
+    current: Color,
+    reader: &mut impl BitReader,
+    allow_1d_extension: bool,
+) -> RunDecode {
+    let mut sum: u32 = 0;
+    loop {
+        // ITU-T T.4 Table 4/5: 1-D uncompressed mode entrance (`000000001111`).
+        if allow_1d_extension && reader.peek(12) == Some(0x000F) {
+            return RunDecode::Unsupported;
+        }
+        // Nine leading zeros cannot start any valid T.4 white (max 7) or black
+        // (max 6) run-length code; bail before the prefix table consumes EOL bits.
+        if reader.peek(9) == Some(0) {
+            return RunDecode::Eol;
+        }
+        let n = match current {
+            Color::Black => black::decode(reader),
+            Color::White => white::decode(reader),
+        };
+        let Some(n) = n else {
+            return RunDecode::Unavailable;
+        };
+        match sum.checked_add(u32::from(n)) {
+            Some(next) => sum = next,
+            None => return RunDecode::Overflow,
+        }
+        if n < 64 {
+            return RunDecode::Run(sum);
+        }
+    }
+}
+
 fn colored(current: Color, reader: &mut impl BitReader) -> Option<u32> {
     //debug!("{:?}", current);
     match current {
@@ -222,6 +263,142 @@ impl<E> std::fmt::Display for DecodeError<E> {
 }
 impl<E: std::error::Error> std::error::Error for DecodeError<E> {}
 
+pub(crate) enum Line2dStatus {
+    Complete,
+    Eof,
+    CodeUnavailable,
+}
+
+/// Shared 2D line decoder used by both `Group4Decoder` and `unified::Decoder`.
+///
+/// When `strict` is false, preserves `Group4Decoder` compatibility (breaking
+/// out of the row loop on out-of-range/non-monotonic vertical steps and
+/// accepting horizontal mode as-is). When `strict` is true, rejects
+/// out-of-range/non-monotonic vertical steps, horizontal runs exceeding
+/// `width` or producing non-monotonic edges, and missing `b2` in pass mode.
+pub(crate) fn decode_2d_line<R: BitReader>(
+    reader: &mut R,
+    reference: &[u32],
+    current: &mut Vec<u32>,
+    width: u32,
+    strict: bool,
+) -> Result<Line2dStatus, DecodeError<R::Error>> {
+    let mut transitions = Transitions::new(reference);
+    let mut a0 = 0;
+    let mut color = Color::White;
+    let mut start_of_row = true;
+
+    loop {
+        if strict && reader.peek(7) == Some(0) {
+            return Ok(Line2dStatus::Eof);
+        }
+        let mode = match mode::decode(reader) {
+            Some(mode) => mode,
+            None => return Ok(Line2dStatus::CodeUnavailable),
+        };
+
+        match mode {
+            Mode::Pass => {
+                if start_of_row && color == Color::White {
+                    transitions.pos += 1;
+                } else {
+                    transitions
+                        .next_color(a0, !color, false)
+                        .ok_or(DecodeError::Invalid)?;
+                }
+                if let Some(b2) = transitions.next() {
+                    a0 = b2;
+                } else if strict {
+                    return Err(DecodeError::Invalid);
+                }
+            }
+            Mode::Vertical(delta) => {
+                let b1 = transitions
+                    .next_color(a0, !color, start_of_row)
+                    .unwrap_or(width);
+                let a1 = match b1.checked_add_signed(delta as i32) {
+                    Some(a1) if (start_of_row || a1 > a0) && a1 <= width => a1,
+                    _ if strict => return Err(DecodeError::Invalid),
+                    _ => break,
+                };
+                // Canonical form: only store transitions strictly less
+                // than width. A transition at width is the implicit
+                // end-of-line and is not a color change.
+                if a1 < width {
+                    current.push(a1);
+                }
+                color = !color;
+                a0 = a1;
+                if delta < 0 {
+                    transitions.seek_back(a0);
+                }
+            }
+            Mode::Horizontal => {
+                let (a0a1, a1a2) = if strict {
+                    let a0a1 = match colored_strict(color, reader, false) {
+                        RunDecode::Run(n) => n,
+                        RunDecode::Eol => return Ok(Line2dStatus::Eof),
+                        RunDecode::Unsupported => return Err(DecodeError::Unsupported),
+                        RunDecode::Unavailable => return Ok(Line2dStatus::CodeUnavailable),
+                        RunDecode::Overflow => return Err(DecodeError::Invalid),
+                    };
+                    let a1a2 = match colored_strict(!color, reader, false) {
+                        RunDecode::Run(n) => n,
+                        RunDecode::Eol => return Ok(Line2dStatus::Eof),
+                        RunDecode::Unsupported => return Err(DecodeError::Unsupported),
+                        RunDecode::Unavailable => return Ok(Line2dStatus::CodeUnavailable),
+                        RunDecode::Overflow => return Err(DecodeError::Invalid),
+                    };
+                    (a0a1, a1a2)
+                } else {
+                    let Some(a0a1) = colored(color, reader) else {
+                        return Ok(Line2dStatus::CodeUnavailable);
+                    };
+                    let Some(a1a2) = colored(!color, reader) else {
+                        return Ok(Line2dStatus::CodeUnavailable);
+                    };
+                    (a0a1, a1a2)
+                };
+                let a1 = a0.checked_add(a0a1).ok_or(DecodeError::Invalid)?;
+                let a2 = a1.checked_add(a1a2).ok_or(DecodeError::Invalid)?;
+                if strict {
+                    let non_monotonic_a1 = current.last().is_some_and(|&prev| a1 <= prev);
+                    if non_monotonic_a1 || a2 > width || (a2 < width && a1a2 == 0) {
+                        return Err(DecodeError::Invalid);
+                    }
+                }
+                if a1 < width {
+                    current.push(a1);
+                }
+                if a2 >= width {
+                    break;
+                }
+                current.push(a2);
+                a0 = a2;
+            }
+            Mode::Extension => {
+                if reader.peek(3).is_none() {
+                    return Ok(Line2dStatus::CodeUnavailable);
+                }
+                if strict {
+                    reader.consume(3).map_err(DecodeError::Reader)?;
+                } else {
+                    let _ = reader.consume(3);
+                }
+                return Err(DecodeError::Unsupported);
+            }
+            Mode::EOF => return Ok(Line2dStatus::Eof),
+        }
+        start_of_row = false;
+
+        if a0 >= width {
+            break;
+        }
+    }
+
+    Ok(Line2dStatus::Complete)
+}
+
 pub struct Group4Decoder<R> {
     reader: ByteReader<R>,
     reference: Vec<u32>,
@@ -240,91 +417,17 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Group4Decoder<R> {
     // when Complete::Complete is returned, there is no useful data in .transitions() or .line()
     pub fn advance(&mut self) -> Result<DecodeStatus, DecodeError<E>> {
         self.current.clear();
-        let mut transitions = Transitions::new(&self.reference);
-        let mut a0 = 0;
-        let mut color = Color::White;
-        let mut start_of_row = true;
-        //debug!("\n\nline {}", y);
-
-        loop {
-            //reader.print_peek();
-            let mode = match mode::decode(&mut self.reader) {
-                Some(mode) => mode,
-                None => return Err(DecodeError::Invalid),
-            };
-            //debug!("  {:?}, color={:?}, a0={}", mode, color, a0);
-
-            match mode {
-                Mode::Pass => {
-                    if start_of_row && color == Color::White {
-                        transitions.pos += 1;
-                    } else {
-                        transitions
-                            .next_color(a0, !color, false)
-                            .ok_or(DecodeError::Invalid)?;
-                    }
-                    //debug!("b1={}", b1);
-                    if let Some(b2) = transitions.next() {
-                        //debug!("b2={}", b2);
-                        a0 = b2;
-                    }
-                }
-                Mode::Vertical(delta) => {
-                    let b1 = transitions
-                        .next_color(a0, !color, start_of_row)
-                        .unwrap_or(self.width);
-                    let a1 = match b1.checked_add_signed(delta as i32) {
-                        Some(a1) if (start_of_row || a1 > a0) && a1 <= self.width => a1,
-                        _ => break,
-                    };
-                    //debug!("transition to {:?} at {}", !color, a1);
-                    // Canonical form: only store transitions strictly less
-                    // than width. A transition at width is the implicit
-                    // end-of-line and is not a color change. This matches
-                    // the encoder's `self.current` representation (see
-                    // encoder.rs — it only pushes values yielded by pels,
-                    // which are always in [0, width-1]).
-                    if a1 < self.width {
-                        self.current.push(a1);
-                    }
-                    color = !color;
-                    a0 = a1;
-                    if delta < 0 {
-                        transitions.seek_back(a0);
-                    }
-                }
-                Mode::Horizontal => {
-                    let a0a1 = colored(color, &mut self.reader).ok_or(DecodeError::Invalid)?;
-                    let a1a2 = colored(!color, &mut self.reader).ok_or(DecodeError::Invalid)?;
-                    let a1 = a0.checked_add(a0a1).ok_or(DecodeError::Invalid)?;
-                    let a2 = a1.checked_add(a1a2).ok_or(DecodeError::Invalid)?;
-                    //debug!("a0a1={}, a1a2={}, a1={}, a2={}", a0a1, a1a2, a1, a2);
-
-                    // Same canonical form rule: never store a transition
-                    // at width (it's the end-of-line sentinel, not a flip).
-                    if a1 < self.width {
-                        self.current.push(a1);
-                    }
-                    if a2 >= self.width {
-                        break;
-                    }
-                    self.current.push(a2);
-                    a0 = a2;
-                }
-                Mode::Extension => {
-                    let _ext = self.reader.peek(3).ok_or(DecodeError::Invalid)?;
-                    let _ = self.reader.consume(3);
-                    return Err(DecodeError::Unsupported);
-                }
-                Mode::EOF => return Ok(DecodeStatus::End),
-            }
-            start_of_row = false;
-
-            if a0 >= self.width {
-                break;
-            }
+        match decode_2d_line(
+            &mut self.reader,
+            &self.reference,
+            &mut self.current,
+            self.width,
+            false,
+        )? {
+            Line2dStatus::Complete => {}
+            Line2dStatus::Eof => return Ok(DecodeStatus::End),
+            Line2dStatus::CodeUnavailable => return Err(DecodeError::Invalid),
         }
-        //debug!("{:?}", current);
 
         std::mem::swap(&mut self.reference, &mut self.current);
         self.current.clear();
