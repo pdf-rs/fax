@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.9"
+hayro-ccitt = "0.5.0"
 
 [dependencies.fax]
 path = ".."
@@ -33,6 +34,20 @@ doc = false
 [[bin]]
 name = "fuzz_roundtrip_g4"
 path = "fuzz_targets/fuzz_roundtrip_g4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decode_unified"
+path = "fuzz_targets/fuzz_decode_unified.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_oracles"
+path = "fuzz_targets/fuzz_diff_oracles.rs"
 test = false
 doc = false
 bench = false
