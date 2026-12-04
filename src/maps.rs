@@ -13,27 +13,54 @@ impl<T: Copy> Entry<T> {
                 Some(val)
             }
             Entry::Leaf(width, lut) => {
-                let index = reader.peek(width)?;
-                let (val, len) = lut[index as usize]?;
+                let (index, available) = table_index(reader, width)?;
+                let (val, len) = lut[index]?;
+                if available < width && len > available {
+                    return None;
+                }
                 reader.consume(len).ok()?;
                 Some(val)
             }
             Entry::Prefix(width, lut) => {
-                let index = reader.peek(width)?;
-                let entry = &lut[index as usize];
+                let (index, available) = table_index(reader, width)?;
+                let entry = &lut[index];
                 match *entry {
-                    Entry::Value(val, len) => {
+                    // The mode table has a legacy EOF shortcut: a full
+                    // seven-bit lookup can recognize the twelve-bit marker.
+                    Entry::Value(val, len) if available == width || len <= available => {
                         reader.consume(len).ok()?;
                         Some(val)
                     }
-                    _ => {
+                    Entry::Value(..) => None,
+                    _ if available == width => {
                         reader.consume(width).ok()?;
                         entry.find(reader)
                     }
+                    _ => None,
                 }
             }
         }
     }
+}
+
+fn table_index(reader: &impl BitReader, width: u8) -> Option<(usize, u8)> {
+    match reader.peek(width) {
+        Some(index) => Some((usize::from(index), width)),
+        None => short_table_index(reader, width),
+    }
+}
+
+#[cold]
+fn short_table_index(reader: &impl BitReader, width: u8) -> Option<(usize, u8)> {
+    // A short code can finish before the end of the table's lookup window.
+    // Extend only the table index. For a short lookup, the caller checks the
+    // actual code length against the available bits before consuming it.
+    for available in (1..width).rev() {
+        if let Some(prefix) = reader.peek(available) {
+            return Some((usize::from(prefix) << (width - available), available));
+        }
+    }
+    None
 }
 
 pub const EDFB_HALF: Bits = Bits { data: 1, len: 12 };
