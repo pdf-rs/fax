@@ -148,3 +148,84 @@ fn run_codes_at_exact_input_end_require_every_bit() {
         }
     }
 }
+
+fn unified_matches_rows(rows: &[Vec<Color>], width: u32) -> bool {
+    let data = encode_without_eofb(rows, width);
+    let mut opts = fax::unified::DecodeOptions::new(
+        fax::unified::EncodingMode::Group4,
+        width,
+        Some(rows.len() as u32),
+    );
+    opts.end_of_block = false;
+    opts.limits = Some(fax::unified::Limits::new(
+        Some(u64::from(width) * rows.len() as u64),
+        Some(data.len()),
+    ));
+    let mut decoded = Vec::new();
+    let res = fax::unified::decode(data.iter().copied(), opts, |line| {
+        assert!(
+            line.iter().all(|&t| t < width) && line.windows(2).all(|w| w[0] < w[1]),
+            "non-canonical unified transitions {:?} at width {}",
+            line,
+            width
+        );
+        decoded.push(decoder::pels(line, width).collect::<Vec<_>>());
+    });
+    res.is_ok() && decoded == rows
+}
+
+#[test]
+fn unified_g4_without_eofb_decodes_last_row() {
+    let mut failures = Vec::new();
+    for seed in 0..200 {
+        let width = 1 + seed % 40;
+        let img = rows(width, 3, seed);
+        if !unified_matches_rows(&img, width) {
+            failures.push(seed);
+        }
+        // Marker-terminated mode (end_of_block = true) must reject strips without EOFB.
+        let data = encode_without_eofb(&img, width);
+        let strict =
+            fax::unified::DecodeOptions::new(fax::unified::EncodingMode::Group4, width, Some(3));
+        assert!(
+            matches!(
+                fax::unified::decode(data.iter().copied(), strict, |_| {}),
+                Err(fax::unified::Error::Invalid)
+            ),
+            "seed {} without EOFB unexpectedly accepted with end_of_block=true",
+            seed
+        );
+    }
+    assert!(failures.is_empty(), "rows differ for seeds {:?}", failures);
+}
+
+#[test]
+fn unified_g4_without_eofb_decodes_every_small_row_pair() {
+    for width in 1..=8 {
+        let rows: Vec<Vec<Color>> = (0..1u32 << width)
+            .map(|pattern| {
+                (0..width)
+                    .map(|x| {
+                        if pattern & (1 << x) != 0 {
+                            Color::Black
+                        } else {
+                            Color::White
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        for (first, reference) in rows.iter().enumerate() {
+            for (second, current) in rows.iter().enumerate() {
+                assert!(
+                    unified_matches_rows(&[reference.clone(), current.clone()], width),
+                    "unified row pair differs at width {} for patterns {} and {}",
+                    width,
+                    first,
+                    second
+                );
+            }
+        }
+    }
+}
