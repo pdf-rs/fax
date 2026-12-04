@@ -20,8 +20,10 @@ macro_rules! debug {
 
 pub mod maps;
 
-/// Decoder module
+/// Group 3 and Group 4 decoders, row status, and pixel iteration helpers.
 pub mod decoder;
+
+pub mod unified;
 
 /// Encoder module
 pub mod encoder;

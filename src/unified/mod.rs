@@ -1,0 +1,892 @@
+//! Unified CCITT Group 3 / Group 4 decoder.
+//!
+//! Provides a single [`Decoder`] struct that handles Group 4 (T.6 / MMR),
+//! Group 3 1D (T.4 MH), and Group 3 2D (T.4 MR) coding through
+//! [`DecodeOptions`], supporting the full PDF `CCITTFaxDecode` parameter set
+//! (ISO 32000-1/2 §7.4.6 Table 11) as well as TIFF CCITT strips.
+//!
+//! # Supported PDF and TIFF options
+//!
+//! - `encoding`: [`EncodingMode::Group4`] (T.6 / PDF `K < 0` / TIFF Compression 4),
+//!   [`EncodingMode::Group3_1D`] (T.4 1D / PDF `K == 0` / TIFF Compression 2 & 3),
+//!   [`EncodingMode::Group3_2D`] (T.4 2D / PDF `K > 0` / TIFF Compression 3 with `T4Options` bit 0).
+//!   Use [`DecodeOptions::pdf`] to construct options directly from PDF's `K` and `Columns`.
+//! - `columns`: image width in pixels (must be `>= 1`; PDF `Columns`, TIFF `ImageWidth`).
+//! - `rows`: expected height in rows (`None` for PDF `Rows = 0` or unknown height;
+//!   `Some(h)` for height-delimited TIFF strips or PDF `EndOfBlock = false`).
+//! - `end_of_line`: when `true`, requires an EOL marker before every row (for all
+//!   encoding modes, including Group 4); when `false`, EOL markers are optional and
+//!   accepted if present (matching ISO 32000-1/2 `EndOfLine`).
+//! - `rows_are_byte_aligned`: pre-line byte alignment before each encoded line
+//!   (covering PDF `EncodedByteAlign`, TIFF Compression 2, TIFF `T4Options` bit 2
+//!   `FILLBITS`, and TIFF-F RFC 3949).
+//! - `end_of_block`: when `true` (PDF default), marker termination (EOFB for Group 4,
+//!   6-EOL RTC for Group 3) takes precedence over `rows`; when `false`, decoding stops
+//!   at `rows` (if set) or an early EOB marker.
+//! - `allow_eof`: when `true` (set by [`DecodeOptions::pdf`]), clean end of input at
+//!   a row boundary ends decoding with [`DecodeStatus::End`] (even when `end_of_block`
+//!   is `true` and the EOB marker is omitted, or when `end_of_block` is `false` and
+//!   `rows` is `None` or larger than the stream). When `false` (default in
+//!   [`DecodeOptions::new`]), missing markers and truncated strips return
+//!   [`Error::Invalid`].
+//! - `black_is_1`: pixel polarity for packed 1-bit output via [`Decoder::pack_row`]
+//!   and [`pack_row`] (`false` = PDF default `1 = white, 0 = black`; `true` =
+//!   `1 = black, 0 = white`). [`Decoder::transitions`] always yields canonical
+//!   white-first CCITT transitions.
+//! - `damaged_rows_before_error`: error concealment for Group 3 streams with
+//!   `end_of_line = true` (PDF `DamagedRowsBeforeError`).
+//! - `msb_first`: bit order within bytes (`true` for MSB-first / PDF / TIFF
+//!   `FillOrder = 1`, `false` for LSB-first / TIFF `FillOrder = 2`).
+//! - `limits`: [`Limits`] bounding total decoded pixels and total input bytes pulled
+//!   from the reader.
+//!
+//! # Strictness notes
+//! - Uncompressed mode (`0000001xxx` in 2D and `000000001111` in 1D) returns
+//!   [`Error::Unsupported`].
+//! - 1D row decoding rejects interior zero-length runs (only a leading white
+//!   zero-length run is permitted to start a line with black).
+
+mod reader;
+mod rtc;
+
+use std::convert::Infallible;
+
+use crate::decoder::{
+    colored_strict, decode_2d_line, DecodeError, DecodeStatus, Line2dStatus, RunDecode,
+};
+use crate::Color;
+
+use reader::{ErrorCapturingReader, UnifiedReader};
+use rtc::{is_direct_g3_rtc, probe_and_consume_rtc, PrepareOutcome, EOFB};
+
+/// Error type for the unified decoder.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error<E> {
+    /// Error from the underlying reader.
+    Reader(E),
+    /// Invalid or malformed data (or invalid [`DecodeOptions`]).
+    Invalid,
+    /// Unsupported feature (e.g., uncompressed extension mode).
+    Unsupported,
+    /// A configured resource limit in [`Limits`] was exceeded.
+    LimitExceeded,
+}
+
+impl<E> From<DecodeError<E>> for Error<E> {
+    fn from(e: DecodeError<E>) -> Self {
+        match e {
+            DecodeError::Reader(e) => Error::Reader(e),
+            DecodeError::Invalid => Error::Invalid,
+            DecodeError::Unsupported => Error::Unsupported,
+        }
+    }
+}
+
+impl<E> std::fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Reader(_) => write!(f, "reader error"),
+            Error::Invalid => write!(f, "invalid data"),
+            Error::Unsupported => write!(f, "unsupported feature"),
+            Error::LimitExceeded => write!(f, "resource limit exceeded"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for Error<E> {}
+
+/// Coding mode for CCITT fax decoding.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodingMode {
+    /// Group 4 two-dimensional coding (ITU-T T.6 / MMR / PDF `K < 0` / TIFF Compression 4).
+    Group4,
+    /// Group 3 one-dimensional coding (ITU-T T.4 MH / PDF `K == 0` / TIFF Compression 2 & 3).
+    Group3_1D,
+    /// Group 3 mixed 1D/2D coding (ITU-T T.4 MR / PDF `K > 0` / TIFF Compression 3 with 2D flag).
+    ///
+    /// Decoding selects 1D vs 2D per line from the T.4 tag bit (`1` = 1D, `0` = 2D).
+    Group3_2D,
+}
+
+/// Resource limits for untrusted input.
+///
+/// [`Limits::default()`] caps total decoded pixels at `65535 * 65535`
+/// (~4.29 Gpx, or ~512 MiB as 1-bit packed pixels) and leaves `max_input_bytes`
+/// unbounded. Lower both limits when decoding untrusted inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// Maximum total decoded pixels. `None` = unlimited.
+    ///
+    /// Marker-terminated decoding counts the rows it emits. Height-delimited
+    /// decoding checks the configured height before pulling input.
+    pub max_pixels: Option<u64>,
+    /// Maximum input bytes pulled from the underlying iterator (including
+    /// lookahead, EOL skipping, damaged-row resync, and trailing markers).
+    /// `None` = unlimited.
+    ///
+    /// Note: when `DecodeOptions::allow_eof` is `true` and decoding reaches a
+    /// clean row boundary at exactly `max_input_bytes`, the decoder probes the
+    /// iterator once to distinguish genuine EOF (`None`) from truncated data
+    /// (`Some(_)` -> `Error::LimitExceeded`).
+    pub max_input_bytes: Option<usize>,
+}
+
+impl Limits {
+    /// Construct limits with explicit pixel and input-byte caps.
+    pub fn new(max_pixels: Option<u64>, max_input_bytes: Option<usize>) -> Self {
+        Limits {
+            max_pixels,
+            max_input_bytes,
+        }
+    }
+
+    /// Construct unbounded limits (no pixel or input-byte cap).
+    pub fn unbounded() -> Self {
+        Limits {
+            max_pixels: None,
+            max_input_bytes: None,
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            // Default to u16 x u16 range (~4.29 Gpx / ~512 MiB packed).
+            // Lower explicitly for untrusted inputs or raise for larger images.
+            max_pixels: Some(u64::from(u16::MAX) * u64::from(u16::MAX)),
+            max_input_bytes: None,
+        }
+    }
+}
+
+/// Options for the unified CCITT decoder.
+///
+/// [`DecodeOptions::default()`] configures Group 4 coding with PDF's default
+/// width (`1728` columns), `end_of_block = true`, `allow_eof = false`,
+/// `msb_first = true`, and [`Limits::default()`]. Prefer [`DecodeOptions::new`]
+/// for TIFF / strict CCITT or [`DecodeOptions::pdf`] for PDF `CCITTFaxDecode`.
+///
+/// # Termination policy (`end_of_block`, `rows`, and `allow_eof`)
+/// - When `end_of_block` is `true` (PDF default), marker termination takes
+///   precedence over `rows`: decoding continues until the end-of-block marker
+///   (24-bit EOFB for Group 4, 6-EOL RTC for Group 3), even if more or fewer
+///   rows than `rows` are present. If input ends cleanly at a row boundary
+///   without a marker, decoding returns [`DecodeStatus::End`] when `allow_eof`
+///   is `true` (ISO 32000-1/2 §7.4.6) and [`Error::Invalid`] when `allow_eof`
+///   is `false`.
+/// - When `end_of_block` is `false`, decoding stops after `rows` rows (when
+///   `rows` is `Some(height)`), on an early EOFB/RTC, or at clean EOF when
+///   `allow_eof` is `true`. When `allow_eof` is `false`, `rows` must be
+///   `Some(height)` and premature EOF before `height` rows returns
+///   [`Error::Invalid`].
+/// - Neither [`Decoder::advance`] nor [`decode`] synthesizes trailing all-white
+///   padding rows; both entry points emit the exact same decoded rows. (Legacy
+///   [`crate::decoder::decode_g4`] preserves its existing white-padding behavior.)
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DecodeOptions {
+    /// Image width in pixels (must be `>= 1`).
+    pub columns: u32,
+    /// Expected height in rows when `end_of_block` is `false`.
+    /// Ignored when `end_of_block` is `true`.
+    pub rows: Option<u32>,
+    /// Coding mode (Group 4, Group 3 1D, Group 3 2D).
+    pub encoding: EncodingMode,
+    /// Align to a byte boundary before each encoded line.
+    ///
+    /// Covers PDF `EncodedByteAlign`, TIFF Compression 2 (CCITT RLE),
+    /// TIFF `T4Options` bit 2 (`FILLBITS`), and TIFF-F (RFC 3949).
+    /// A Group 4 EOFB (or Group 3 RTC with `end_of_line = false`) may follow
+    /// the last row directly or start on the next byte boundary.
+    pub rows_are_byte_aligned: bool,
+    /// Require an EOL marker before every encoded line (for all coding modes,
+    /// including Group 4).
+    ///
+    /// When `false`, EOL markers are optional and accepted if present (matching
+    /// ISO 32000-1/2 `EndOfLine = false`). For TIFF, use `true` for Compression 3
+    /// and `false` for Compression 2 and 4.
+    pub end_of_line: bool,
+    /// Expect an end-of-block marker (EOFB for Group 4, RTC for Group 3).
+    /// Set to `false` with `rows: Some(h)` for height-delimited TIFF strips.
+    pub end_of_block: bool,
+    /// Allow clean end of input at a row boundary (or after trailing zero pad
+    /// bits / a single trailing EOL / partial RTC at EOF) to terminate decoding
+    /// with [`DecodeStatus::End`].
+    ///
+    /// Enabled by [`DecodeOptions::pdf`] to match ISO 32000-1/2 §7.4.6. Disabled
+    /// by default in [`DecodeOptions::new`] so missing markers and truncated
+    /// strips are reported as [`Error::Invalid`].
+    pub allow_eof: bool,
+    /// Output bit polarity for [`Decoder::pack_row`] and [`pack_row`].
+    ///
+    /// `false` (PDF default): `1 = white, 0 = black`.
+    /// `true`: `1 = black, 0 = white`.
+    ///
+    /// Does not affect [`Decoder::transitions`], which always uses canonical
+    /// white-first CCITT transitions.
+    pub black_is_1: bool,
+    /// Number of damaged rows to tolerate before returning [`Error::Invalid`]
+    /// (PDF `DamagedRowsBeforeError`, default `0`).
+    ///
+    /// Applies only when `end_of_line` is `true` and `encoding` is
+    /// [`EncodingMode::Group3_1D`] or [`EncodingMode::Group3_2D`] (`K >= 0`).
+    /// Per ISO 32000-1:2008 §7.4.6 Table 11, on a damaged row the decoder
+    /// resynchronizes to the next EOL (honoring [`Limits::max_input_bytes`])
+    /// and substitutes the previous row if it was undamaged (and not row 0), or
+    /// an all-white row if the previous row was also damaged.
+    pub damaged_rows_before_error: u32,
+    /// Bit order within bytes. `true` = MSB first (standard / PDF / TIFF `FillOrder = 1`).
+    /// `false` = LSB first (TIFF `FillOrder = 2`).
+    pub msb_first: bool,
+    /// Resource limits for untrusted input.
+    pub limits: Option<Limits>,
+}
+
+impl DecodeOptions {
+    /// Create strict options for the given encoding mode and dimensions.
+    ///
+    /// Defaults to MSB-first, `end_of_block = true`, `allow_eof = false`,
+    /// `rows_are_byte_aligned = false`, `end_of_line = true` for Group 3 modes
+    /// (`false` for Group 4), `black_is_1 = false`,
+    /// `damaged_rows_before_error = 0`, and default [`Limits`].
+    pub fn new(encoding: EncodingMode, columns: u32, rows: Option<u32>) -> Self {
+        let end_of_line = matches!(encoding, EncodingMode::Group3_1D | EncodingMode::Group3_2D);
+        DecodeOptions {
+            columns,
+            rows,
+            encoding,
+            end_of_line,
+            ..DecodeOptions::default()
+        }
+    }
+
+    /// Create options matching PDF `CCITTFaxDecode` defaults (ISO 32000-1/2 §7.4.6 Table 11).
+    ///
+    /// Maps `k < 0` to [`EncodingMode::Group4`], `k == 0` to
+    /// [`EncodingMode::Group3_1D`], and `k > 0` to [`EncodingMode::Group3_2D`].
+    /// Sets `rows = None`, `end_of_line = false`, `rows_are_byte_aligned = false`,
+    /// `end_of_block = true`, `allow_eof = true`, `black_is_1 = false`,
+    /// `damaged_rows_before_error = 0`, `msb_first = true`, and default [`Limits`].
+    pub fn pdf(k: i32, columns: u32) -> Self {
+        let encoding = if k < 0 {
+            EncodingMode::Group4
+        } else if k == 0 {
+            EncodingMode::Group3_1D
+        } else {
+            EncodingMode::Group3_2D
+        };
+        DecodeOptions {
+            columns,
+            rows: None,
+            encoding,
+            rows_are_byte_aligned: false,
+            end_of_line: false,
+            end_of_block: true,
+            allow_eof: true,
+            black_is_1: false,
+            damaged_rows_before_error: 0,
+            msb_first: true,
+            limits: Some(Limits::default()),
+        }
+    }
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        DecodeOptions {
+            columns: 1728,
+            rows: None,
+            encoding: EncodingMode::Group4,
+            rows_are_byte_aligned: false,
+            end_of_line: false,
+            end_of_block: true,
+            allow_eof: false,
+            black_is_1: false,
+            damaged_rows_before_error: 0,
+            msb_first: true,
+            limits: Some(Limits::default()),
+        }
+    }
+}
+
+/// Unified CCITT Group 3 / Group 4 decoder.
+///
+/// Handles Group 4, Group 3 1D, and Group 3 2D coding through a single
+/// struct configured via [`DecodeOptions`].
+///
+/// # Row-ready vs end contract
+/// - `Ok(DecodeStatus::Incomplete)` always means a new row was decoded and
+///   committed; call [`Decoder::transitions`] for canonical white-first edges
+///   (strictly increasing, strictly `< columns`) or [`Decoder::pack_row`] for
+///   1-bit packed bytes honoring [`DecodeOptions::black_is_1`].
+/// - `Ok(DecodeStatus::End)` always means no new row was produced (the stream
+///   or row limit has ended).
+pub struct Decoder<R> {
+    reader: UnifiedReader<R>,
+    reference: Vec<u32>,
+    current: Vec<u32>,
+    options: DecodeOptions,
+    lines_decoded: u32,
+    pixels_emitted: u64,
+    damaged_rows: u32,
+    prev_row_damaged: bool,
+    eol_already_consumed: bool,
+    pending_empty_damaged_rows: u8,
+    finished: bool,
+}
+
+impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
+    /// Create a new decoder with the given options.
+    pub fn new(reader: R, options: DecodeOptions) -> Result<Self, Error<E>> {
+        if options.columns == 0 {
+            return Err(Error::Invalid);
+        }
+        if !options.end_of_block && options.rows.is_none() && !options.allow_eof {
+            return Err(Error::Invalid);
+        }
+
+        let max_input_bytes = options.limits.as_ref().and_then(|l| l.max_input_bytes);
+        let max_pixels = options.limits.as_ref().and_then(|l| l.max_pixels);
+        let height = options.rows.filter(|_| !options.end_of_block);
+        // Check a declared height before pulling any input bytes. In
+        // marker-terminated streams the budget applies to the actual rows.
+        if let (Some(max_pixels), Some(rows)) = (max_pixels, height) {
+            if u64::from(options.columns) * u64::from(rows) > max_pixels {
+                return Err(Error::LimitExceeded);
+            }
+        }
+
+        let zero_height_delimited = height == Some(0);
+        let reader = UnifiedReader::new(
+            reader,
+            !options.msb_first,
+            max_input_bytes,
+            !zero_height_delimited,
+        )?;
+
+        Ok(Decoder {
+            reader,
+            reference: Vec::new(),
+            current: Vec::new(),
+            options,
+            lines_decoded: 0,
+            pixels_emitted: 0,
+            damaged_rows: 0,
+            prev_row_damaged: false,
+            eol_already_consumed: false,
+            pending_empty_damaged_rows: 0,
+            finished: zero_height_delimited,
+        })
+    }
+
+    fn can_recover_damaged(&self) -> bool {
+        self.options.end_of_line
+            && !matches!(self.options.encoding, EncodingMode::Group4)
+            && self.options.damaged_rows_before_error > 0
+    }
+
+    /// Decode the next line.
+    ///
+    /// Returns `Ok(DecodeStatus::Incomplete)` when a new row is ready in
+    /// [`Decoder::transitions`], and `Ok(DecodeStatus::End)` when no more rows
+    /// remain (EOFB/RTC reached, row limit satisfied, or clean EOF with
+    /// `allow_eof = true`).
+    pub fn advance(&mut self) -> Result<DecodeStatus, Error<E>> {
+        if self.finished {
+            return Ok(DecodeStatus::End);
+        }
+
+        // In height-delimited mode (`end_of_block = false`), `rows` caps decoding.
+        // In marker-terminated mode (`end_of_block = true`), the EOB marker
+        // takes precedence over `rows` (PDF `EndOfBlock` semantics).
+        if !self.options.end_of_block {
+            if let Some(rows) = self.options.rows {
+                if self.lines_decoded >= rows {
+                    self.reader.align_eod_in_place();
+                    self.finished = true;
+                    return Ok(DecodeStatus::End);
+                }
+            }
+        }
+
+        let width = self.options.columns;
+        let next_pixels = self.pixels_emitted.checked_add(u64::from(width));
+        let max_pixels = self.options.limits.as_ref().and_then(|l| l.max_pixels);
+        let check_pixel_budget = || {
+            if max_pixels.is_some_and(|max| next_pixels.map_or(true, |p| p > max)) {
+                Err(Error::LimitExceeded)
+            } else {
+                Ok(())
+            }
+        };
+
+        // Drain any consecutive empty damaged rows discovered during an
+        // earlier EOL/RTC scan (e.g., `EOL EOL EOL <row>`).
+        if self.pending_empty_damaged_rows > 0 {
+            check_pixel_budget()?;
+            self.pending_empty_damaged_rows -= 1;
+            return self.commit_substituted_damaged_row(next_pixels.expect("checked above"));
+        }
+
+        // Handle pre-row alignment, EOL framing, EOB markers (EOFB/RTC), and
+        // clean EOF BEFORE enforcing the pixel budget so an image ending right
+        // at `max_pixels` terminates cleanly.
+        match self.prepare_row()? {
+            PrepareOutcome::EndOfBlock => {
+                self.reader.align_eod_in_place();
+                self.finished = true;
+                return Ok(DecodeStatus::End);
+            }
+            PrepareOutcome::EmptyDamagedRows(count) => {
+                check_pixel_budget()?;
+                debug_assert!(count >= 1);
+                self.pending_empty_damaged_rows = count - 1;
+                self.eol_already_consumed = true;
+                return self.commit_substituted_damaged_row(next_pixels.expect("checked above"));
+            }
+            PrepareOutcome::Ready => {}
+        }
+
+        check_pixel_budget()?;
+
+        self.current.clear();
+        let can_recover = self.can_recover_damaged();
+        let is_height_last_row = !self.options.end_of_block
+            && self
+                .options
+                .rows
+                .is_some_and(|rows| self.lines_decoded + 1 >= rows);
+
+        let mut decode_result = match self.options.encoding {
+            EncodingMode::Group4 => self.decode_2d_row(),
+            EncodingMode::Group3_1D => decode_1d_line(&mut self.reader, &mut self.current, width),
+            EncodingMode::Group3_2D => self.decode_g3_2d_row(),
+        };
+
+        // When damaged-row recovery is active on a non-final EOL-framed row,
+        // verify the row ends cleanly at EOL (or clean EOF under allow_eof)
+        // before committing it; trailing overrun bits mark THIS row damaged.
+        if decode_result.is_ok() && can_recover && !is_height_last_row {
+            decode_result = self.verify_post_row_eol();
+        }
+
+        match decode_result {
+            Ok(()) => {
+                std::mem::swap(&mut self.reference, &mut self.current);
+                self.current.clear();
+                self.prev_row_damaged = false;
+                self.lines_decoded += 1;
+                self.pixels_emitted = next_pixels.expect("checked above");
+                if is_height_last_row {
+                    self.reader.align_eod_in_place();
+                    self.finished = true;
+                }
+                Ok(DecodeStatus::Incomplete)
+            }
+            Err(Error::Invalid) if can_recover => {
+                if self.damaged_rows >= self.options.damaged_rows_before_error {
+                    self.damaged_rows = self.damaged_rows.saturating_add(1);
+                    return Err(Error::Invalid);
+                }
+                self.reader.resync_to_eol()?;
+                self.eol_already_consumed = true;
+                self.commit_substituted_damaged_row(next_pixels.expect("checked above"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// ISO 32000-1:2008 §7.4.6 Table 11: substitute previous row if it was
+    /// undamaged (and not row 0), otherwise substitute an all-white row.
+    fn commit_substituted_damaged_row(
+        &mut self,
+        next_pixels: u64,
+    ) -> Result<DecodeStatus, Error<E>> {
+        self.damaged_rows = self.damaged_rows.saturating_add(1);
+        if self.damaged_rows > self.options.damaged_rows_before_error {
+            return Err(Error::Invalid);
+        }
+        if self.prev_row_damaged || self.lines_decoded == 0 {
+            self.reference.clear();
+        }
+        self.current.clear();
+        self.prev_row_damaged = true;
+        self.lines_decoded += 1;
+        self.pixels_emitted = next_pixels;
+        if !self.options.end_of_block
+            && self
+                .options
+                .rows
+                .is_some_and(|rows| self.lines_decoded >= rows)
+        {
+            self.reader.align_eod_in_place();
+            self.finished = true;
+        }
+        Ok(DecodeStatus::Incomplete)
+    }
+
+    /// Check that an EOL (with optional fill/pad bits) or clean EOF follows a
+    /// completed EOL-framed row before committing it under recovery mode.
+    fn verify_post_row_eol(&mut self) -> Result<(), Error<E>> {
+        if self.reader.is_eol_ahead() {
+            return Ok(());
+        }
+        if self.options.allow_eof && self.reader.at_clean_eof()? {
+            return Ok(());
+        }
+        if self.options.rows_are_byte_aligned {
+            // Allow byte-boundary padding (even non-zero pad bits) before the
+            // next byte-aligned EOL.
+            let pad = self.reader.bits_to_byte_boundary();
+            if pad > 0 && self.reader.peek(pad + 9).is_some_and(|v| (v & 0x1FF) == 0) {
+                return Ok(());
+            }
+        }
+        Err(Error::Invalid)
+    }
+
+    /// Consume pre-row alignment/EOL framing and detect EOB markers or clean EOF.
+    fn prepare_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
+        match self.options.encoding {
+            EncodingMode::Group4 => self.prepare_g4_row(),
+            EncodingMode::Group3_1D => self.prepare_g3_row(false),
+            EncodingMode::Group3_2D => self.prepare_g3_row(true),
+        }
+    }
+
+    fn prepare_g4_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
+        if self.options.allow_eof && self.reader.at_clean_eof()? {
+            return Ok(PrepareOutcome::EndOfBlock);
+        }
+
+        if self.lines_decoded > 0 && self.options.rows_are_byte_aligned {
+            if self.options.end_of_line {
+                if !self.reader.is_eol_ahead() {
+                    self.reader.align_to_byte()?;
+                    if self.options.allow_eof && self.reader.at_clean_eof()? {
+                        return Ok(PrepareOutcome::EndOfBlock);
+                    }
+                }
+            } else {
+                // Allow a direct unaligned EOFB right after the final row.
+                // `peek(12) == Some(1)` with `bits_to_byte_boundary() != 0` is
+                // disjoint from zero-padded byte-aligned EOFB (which starts with
+                // >= 12 zeros).
+                if self.reader.bits_to_byte_boundary() != 0
+                    && self.reader.peek(12) == Some(1)
+                    && self.reader.peek_u32(24)? == Some(EOFB)
+                {
+                    self.reader.consume_no_fill(24);
+                    return Ok(PrepareOutcome::EndOfBlock);
+                }
+                self.reader.align_to_byte()?;
+                if self.options.allow_eof && self.reader.at_clean_eof()? {
+                    return Ok(PrepareOutcome::EndOfBlock);
+                }
+            }
+        }
+
+        if self.options.end_of_line {
+            self.reader.skip_to_eol()?;
+            if self.reader.peek(12) == Some(1) {
+                self.reader.consume_no_fill(12);
+                return Ok(PrepareOutcome::EndOfBlock);
+            }
+            if self.options.allow_eof && self.reader.at_clean_eof()? {
+                return Ok(PrepareOutcome::EndOfBlock);
+            }
+            return Ok(PrepareOutcome::Ready);
+        }
+
+        // Group 4 with EndOfLine = false: check exact 24-bit EOFB first, then
+        // optional single EOL (or fill-padded EOFB).
+        if self.reader.peek(7) == Some(0) {
+            if self.reader.peek_u32(24)? == Some(EOFB) {
+                self.reader.consume_no_fill(24);
+                return Ok(PrepareOutcome::EndOfBlock);
+            }
+            if self.reader.is_eol_ahead() {
+                self.reader.skip_to_eol()?;
+                if self.reader.peek(12) == Some(1) {
+                    self.reader.consume_no_fill(12);
+                    return Ok(PrepareOutcome::EndOfBlock);
+                }
+                if self.options.allow_eof && self.reader.at_clean_eof()? {
+                    return Ok(PrepareOutcome::EndOfBlock);
+                }
+            }
+        }
+
+        Ok(PrepareOutcome::Ready)
+    }
+
+    fn prepare_g3_row(&mut self, is_2d: bool) -> Result<PrepareOutcome, Error<E>> {
+        let consumed_eol = if self.eol_already_consumed {
+            self.eol_already_consumed = false;
+            true
+        } else {
+            if self.options.allow_eof && self.reader.at_clean_eof()? {
+                return Ok(PrepareOutcome::EndOfBlock);
+            }
+
+            if self.lines_decoded > 0 && self.options.rows_are_byte_aligned {
+                if self.options.end_of_line {
+                    if !self.reader.is_eol_ahead() {
+                        self.reader.align_to_byte()?;
+                        if self.options.allow_eof && self.reader.at_clean_eof()? {
+                            return Ok(PrepareOutcome::EndOfBlock);
+                        }
+                    }
+                } else if !is_direct_g3_rtc(&mut self.reader, is_2d)? {
+                    self.reader.align_to_byte()?;
+                    if self.options.allow_eof && self.reader.at_clean_eof()? {
+                        return Ok(PrepareOutcome::EndOfBlock);
+                    }
+                }
+            }
+
+            if self.options.end_of_line || self.reader.is_eol_ahead() {
+                self.reader.skip_to_eol()?;
+                true
+            } else {
+                false
+            }
+        };
+
+        if consumed_eol {
+            if self.options.allow_eof && self.reader.at_clean_eof()? {
+                return Ok(PrepareOutcome::EndOfBlock);
+            }
+            let allow_empty_rows = self.can_recover_damaged();
+            return probe_and_consume_rtc(
+                &mut self.reader,
+                is_2d,
+                self.options.allow_eof,
+                allow_empty_rows,
+            );
+        }
+
+        Ok(PrepareOutcome::Ready)
+    }
+
+    fn decode_g3_2d_row(&mut self) -> Result<(), Error<E>> {
+        let tag = match self.reader.peek(1) {
+            Some(t) => t,
+            None => return Err(self.reader.missing_bits_error()),
+        };
+        self.reader.consume_checked(1)?;
+
+        if tag == 1 {
+            decode_1d_line(&mut self.reader, &mut self.current, self.options.columns)
+        } else {
+            self.decode_2d_row()
+        }
+    }
+
+    fn decode_2d_row(&mut self) -> Result<(), Error<E>> {
+        let mut cap = ErrorCapturingReader::new(&mut self.reader);
+        let status = decode_2d_line(
+            &mut cap,
+            &self.reference,
+            &mut self.current,
+            self.options.columns,
+            true,
+        )
+        .map_err(|e| cap.map_decode_error(e))?;
+        cap.take_io_error()?;
+        match status {
+            Line2dStatus::Complete => Ok(()),
+            Line2dStatus::Eof => Err(Error::Invalid),
+            Line2dStatus::CodeUnavailable => Err(self.reader.missing_bits_error()),
+        }
+    }
+
+    /// Get the decoded canonical transitions for the most recently decoded row.
+    ///
+    /// Transitions are strictly increasing positions in `0..columns` starting
+    /// from `Color::White`. Use [`crate::decoder::pels`] to iterate pixel
+    /// colors, or [`Decoder::pack_row`] to write 1-bit packed bytes honoring
+    /// [`DecodeOptions::black_is_1`].
+    pub fn transitions(&self) -> &[u32] {
+        &self.reference
+    }
+
+    /// Pack the most recently decoded row into 1-bit-per-pixel MSB-first bytes,
+    /// honoring [`DecodeOptions::black_is_1`].
+    ///
+    /// See [`pack_row`] for polarity, padding, and buffer length requirements.
+    pub fn pack_row(&self, dst: &mut [u8]) {
+        pack_row(
+            &self.reference,
+            self.options.columns,
+            self.options.black_is_1,
+            dst,
+        );
+    }
+
+    /// Inspect the active decoder options.
+    pub fn options(&self) -> &DecodeOptions {
+        &self.options
+    }
+
+    /// Number of rows decoded and committed so far (including concealed
+    /// damaged rows).
+    pub fn lines_decoded(&self) -> u32 {
+        self.lines_decoded
+    }
+
+    /// Number of damaged rows concealed under
+    /// [`DecodeOptions::damaged_rows_before_error`].
+    pub fn damaged_rows(&self) -> u32 {
+        self.damaged_rows
+    }
+
+    /// Number of bytes pulled from the input iterator, including lookahead.
+    pub fn bytes_consumed(&self) -> usize {
+        self.reader.bytes_read
+    }
+
+    /// Exact number of input bytes consumed up to the current decoder position,
+    /// excluding unread lookahead bytes. After [`DecodeStatus::End`], this
+    /// includes the EOD byte-boundary skip (ISO 32000-1/2 §7.4.6).
+    pub fn bytes_used(&self) -> usize {
+        self.reader.bytes_used()
+    }
+}
+
+/// Pack canonical white-first transitions into 1-bit-per-pixel MSB-first bytes.
+///
+/// - When `black_is_1` is `false` (PDF `CCITTFaxDecode` default), white pixels
+///   are `1` bits and black pixels are `0` bits.
+/// - When `black_is_1` is `true`, black pixels are `1` bits and white pixels
+///   are `0` bits (matching PBM `P4` and TIFF `WhiteIsZero`).
+///
+/// Unused trailing bits in the final byte (when `width % 8 != 0`) are filled
+/// with the white bit value (`1` when `black_is_1 == false`, `0` when
+/// `black_is_1 == true`).
+///
+/// # Panics
+/// Panics if `dst.len() < ((u64::from(width) + 7) / 8) as usize`.
+pub fn pack_row(transitions: &[u32], width: u32, black_is_1: bool, dst: &mut [u8]) {
+    let row_bytes = ((u64::from(width) + 7) / 8) as usize;
+    assert!(
+        dst.len() >= row_bytes,
+        "destination slice too small: need {} bytes for width {}, got {}",
+        row_bytes,
+        width,
+        dst.len()
+    );
+    let row = &mut dst[..row_bytes];
+    let white_byte = if black_is_1 { 0x00 } else { 0xFF };
+    row.fill(white_byte);
+
+    let mut i = 0;
+    while i < transitions.len() {
+        let start = transitions[i].min(width) as usize;
+        let end = transitions.get(i + 1).copied().unwrap_or(width).min(width) as usize;
+        i += 2;
+        if start >= end {
+            continue;
+        }
+        let first_byte = start >> 3;
+        let last_byte = (end - 1) >> 3;
+        let start_mask = 0xFFu8 >> (start & 7);
+        let end_mask = 0xFFu8 << (7 - ((end - 1) & 7));
+        if first_byte == last_byte {
+            let mask = start_mask & end_mask;
+            if black_is_1 {
+                row[first_byte] |= mask;
+            } else {
+                row[first_byte] &= !mask;
+            }
+        } else if black_is_1 {
+            row[first_byte] |= start_mask;
+            row[first_byte + 1..last_byte].fill(0xFF);
+            row[last_byte] |= end_mask;
+        } else {
+            row[first_byte] &= !start_mask;
+            row[first_byte + 1..last_byte].fill(0x00);
+            row[last_byte] &= !end_mask;
+        }
+    }
+}
+
+/// Decode a CCITT-encoded image using the unified decoder.
+///
+/// The callback `line_cb` is called once for each decoded row with canonical
+/// color-change positions (`&[u32]`, all `< options.columns`). Use
+/// [`crate::decoder::pels`] to iterate pixel colors or [`pack_row`] to pack
+/// 1-bit bytes with `options.black_is_1`.
+///
+/// Emits the exact same rows as driving [`Decoder::advance`] directly (no
+/// synthetic trailing white padding when an early EOFB/RTC ends the stream).
+pub fn decode(
+    input: impl Iterator<Item = u8>,
+    options: DecodeOptions,
+    mut line_cb: impl FnMut(&[u32]),
+) -> Result<(), Error<Infallible>> {
+    let reader = input.map(Result::<u8, Infallible>::Ok);
+    let mut decoder = Decoder::new(reader, options)?;
+
+    while let DecodeStatus::Incomplete = decoder.advance()? {
+        line_cb(decoder.transitions());
+    }
+
+    Ok(())
+}
+
+/// Decode a single 1D (run-length) coded line into canonical `u32` transitions.
+///
+/// Requires the decoded runs to sum to exact `width`, rejects interior
+/// zero-length runs (deliberate strictness; only a leading white zero-length
+/// run is allowed to start a line with black), and only stores edges strictly
+/// `< width`.
+fn decode_1d_line<E, R: Iterator<Item = Result<u8, E>>>(
+    reader: &mut UnifiedReader<R>,
+    current: &mut Vec<u32>,
+    width: u32,
+) -> Result<(), Error<E>> {
+    let mut a0: u32 = 0;
+    let mut color = Color::White;
+    let mut start_of_row = true;
+
+    while a0 < width {
+        let mut cap = ErrorCapturingReader::new(reader);
+        let run = match colored_strict(color, &mut cap, true) {
+            RunDecode::Run(p) => {
+                cap.take_io_error()?;
+                p
+            }
+            RunDecode::Unsupported => {
+                cap.take_io_error()?;
+                return Err(Error::Unsupported);
+            }
+            RunDecode::Eol | RunDecode::Overflow => {
+                cap.take_io_error()?;
+                return Err(Error::Invalid);
+            }
+            RunDecode::Unavailable => {
+                cap.take_io_error()?;
+                return Err(reader.missing_bits_error());
+            }
+        };
+        if run == 0 && !start_of_row {
+            return Err(Error::Invalid);
+        }
+        a0 = a0.checked_add(run).ok_or(Error::Invalid)?;
+        if a0 > width {
+            return Err(Error::Invalid);
+        }
+        if a0 < width {
+            current.push(a0);
+        }
+        color = !color;
+        start_of_row = false;
+    }
+
+    Ok(())
+}
