@@ -1,3 +1,76 @@
+//! Pure-Rust CCITT Group 3 and Group 4 bi-level (1-bit black-and-white) image
+//! decoder and Group 4 encoder.
+//!
+//! Designed for PDF (`CCITTFaxDecode`, ISO 32000-1/2 §7.4.6), TIFF (Compression
+//! 2, 3, and 4), and raw ITU-T T.4 / T.6 fax streams with zero required runtime
+//! dependencies and `#![deny(unsafe_code)]`.
+//!
+//! # Row representation
+//!
+//! [`unified`] decoders yield each scanline as a slice of **color-change
+//! positions** (`&[u32]`), strictly increasing and `< width`, implicitly
+//! starting in white:
+//! - `&[]` is an all-white row.
+//! - `&[0]` is an all-black row (switches to black immediately at pixel `0`).
+//! - `&[2, 5]` on an 8-pixel row means pixels `0..2` are white, `2..5` are
+//!   black, and `5..8` are white.
+//!
+//! Convert transitions to 1-bit MSB-first packed bytes with
+//! [`unified::pack_row`] (or [`unified::Decoder::pack_row`]), or iterate
+//! per-pixel [`Color`] values with [`decoder::pels`].
+//!
+//! # Modules
+//! - [`unified`]: Recommended streaming ([`unified::Decoder`], accepts fallible
+//!   byte iterators such as `std::io::Read::bytes()`) and callback
+//!   ([`unified::decode`], for infallible `u8` iterators) decoder supporting
+//!   Group 3 1D, Group 3 2D, and Group 4 with full PDF and TIFF framing
+//!   options, resource [`unified::Limits`], and 1-bit row packing
+//!   ([`unified::pack_row`]).
+//! - [`encoder`]: Group 4 (ITU-T T.6 / MMR) encoder ([`encoder::Encoder`]).
+//! - [`decoder`]: Shared [`decoder::DecodeStatus`] and [`decoder::pels`]
+//!   helpers (used with [`unified`]), plus the legacy Group 3 and Group 4
+//!   decoders preserved for backwards compatibility.
+//! - [`tiff`]: Minimal single-strip TIFF header writer helper.
+//! - [`maps`]: Low-level ITU-T T.4 / T.6 Huffman coding tables.
+//!
+//! # Example
+//!
+//! Encode two 8-pixel scanlines with Group 4 and decode them back through
+//! [`unified::Decoder`]:
+//!
+//! ```
+//! use std::convert::Infallible;
+//! use fax::decoder::{pels, DecodeStatus};
+//! use fax::encoder::Encoder;
+//! use fax::unified::{DecodeOptions, Decoder};
+//! use fax::{Color, VecWriter};
+//!
+//! let rows = [
+//!     vec![Color::White, Color::White, Color::Black, Color::Black,
+//!          Color::White, Color::White, Color::White, Color::White],
+//!     vec![Color::Black; 8],
+//! ];
+//!
+//! let mut enc = Encoder::new(VecWriter::new());
+//! for row in &rows {
+//!     enc.encode_line(row.iter().copied(), 8).unwrap();
+//! }
+//! let encoded = enc.finish().unwrap().finish();
+//!
+//! // Decode as PDF Group 4 (`k = -1`). Wrap slices with Ok::<_, Infallible>.
+//! let opts = DecodeOptions::pdf(-1, 8);
+//! let mut dec = Decoder::new(encoded.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
+//! let mut decoded = Vec::new();
+//! let mut packed = [0u8; 1];
+//! // DecodeStatus::Incomplete means one decoded row is ready to inspect.
+//! while let DecodeStatus::Incomplete = dec.advance().unwrap() {
+//!     decoded.push(pels(dec.transitions(), 8).collect::<Vec<_>>());
+//!     dec.pack_row(&mut packed);
+//! }
+//! assert_eq!(decoded, rows);
+//! assert_eq!(packed, [0x00]); // all-black row under PDF BlackIs1=false (0 = black)
+//! ```
+
 #![deny(unsafe_code)]
 use std::convert::Infallible;
 use std::fmt;
