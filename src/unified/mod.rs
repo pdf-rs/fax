@@ -48,11 +48,10 @@
 //! Decode a markerless, height-delimited TIFF Group 4 strip:
 //!
 //! ```
-//! use fax::unified::{decode, DecodeOptions, EncodingMode};
+//! use fax::unified::{decode, DecodeOptions};
 //!
 //! let strip = [0x0A, 0xE0]; // two 4-pixel rows without EOFB
-//! let mut opts = DecodeOptions::new(EncodingMode::Group4, 4, Some(2));
-//! opts.end_of_block = false;
+//! let opts = DecodeOptions::tiff_group4(4, 2);
 //!
 //! let mut transitions = Vec::new();
 //! decode(strip.iter().copied(), opts, |t| transitions.push(t.to_vec())).unwrap();
@@ -64,7 +63,9 @@
 //! - `encoding`: [`EncodingMode::Group4`] (T.6 / PDF `K < 0` / TIFF Compression 4),
 //!   [`EncodingMode::Group3_1D`] (T.4 1D / PDF `K == 0` / TIFF Compression 2 & 3),
 //!   [`EncodingMode::Group3_2D`] (T.4 2D / PDF `K > 0` / TIFF Compression 3 with `T4Options` bit 0).
-//!   Use [`DecodeOptions::pdf`] to construct options directly from PDF's `K` and `Columns`.
+//!   Use [`DecodeOptions::pdf`] for PDF `CCITTFaxDecode`, or
+//!   [`DecodeOptions::tiff_rle`] / [`DecodeOptions::tiff_group3`] /
+//!   [`DecodeOptions::tiff_group4`] for TIFF 6.0 strips.
 //! - `columns`: image width in pixels (must be `>= 1`; PDF `Columns`, TIFF `ImageWidth`).
 //! - `rows`: expected height in rows (`None` for PDF `Rows = 0` or unknown height;
 //!   `Some(h)` for height-delimited TIFF strips or PDF `EndOfBlock = false`).
@@ -166,6 +167,27 @@ impl<E> From<StopReason> for Error<E> {
     }
 }
 
+impl<E> Error<E> {
+    /// Transform the underlying reader error type.
+    pub fn map_reader<F>(self, f: impl FnOnce(E) -> F) -> Error<F> {
+        match self {
+            Error::Reader(e) => Error::Reader(f(e)),
+            Error::Invalid => Error::Invalid,
+            Error::Unsupported => Error::Unsupported,
+            Error::LimitExceeded => Error::LimitExceeded,
+        }
+    }
+}
+
+impl Error<Infallible> {
+    /// Convert an infallible-reader error (for example from
+    /// [`DecodeOptions::tiff_group3`]) into an [`Error`] with any reader error
+    /// type `E`.
+    pub fn into_error<E>(self) -> Error<E> {
+        self.map_reader(|e| match e {})
+    }
+}
+
 impl<E> From<DecodeError<E>> for Error<E> {
     fn from(e: DecodeError<E>) -> Self {
         match e {
@@ -261,8 +283,10 @@ impl Default for Limits {
 ///
 /// [`DecodeOptions::default()`] configures Group 4 coding with PDF's default
 /// width (`1728` columns), `end_of_block = true`, `allow_eof = false`,
-/// `msb_first = true`, and [`Limits::default()`]. Prefer [`DecodeOptions::new`]
-/// for TIFF / strict CCITT or [`DecodeOptions::pdf`] for PDF `CCITTFaxDecode`.
+/// `msb_first = true`, and [`Limits::default()`]. Prefer [`DecodeOptions::pdf`]
+/// for PDF `CCITTFaxDecode`, [`DecodeOptions::tiff_rle`] /
+/// [`DecodeOptions::tiff_group3`] / [`DecodeOptions::tiff_group4`] for TIFF 6.0
+/// strips, or [`DecodeOptions::new`] for custom strict CCITT streams.
 ///
 /// # Termination policy (`end_of_block`, `rows`, and `allow_eof`)
 ///
@@ -288,10 +312,14 @@ pub struct DecodeOptions {
     pub encoding: EncodingMode,
     /// Enable byte alignment for encoded lines.
     ///
-    /// Covers both pre-line byte padding (PDF `EncodedByteAlign`, TIFF
-    /// Compression 2 / CCITT RLE) and TIFF `T4Options` bit 2 (`FILLBITS`) /
-    /// TIFF-F (RFC 3949), where zero-padding precedes each EOL so the EOL ends
-    /// on a byte boundary.
+    /// Accepts both byte-alignment conventions when `end_of_line` is `true`:
+    /// ITU-T T.4 / TIFF `T4Options` bit 2 (`FILLBITS`), where zero fill bits
+    /// precede each EOL so the EOL *ends* on a byte boundary (and RFC 3949
+    /// TIFF-F where `EOL + tag` ends on a byte boundary), and PDF
+    /// `EncodedByteAlign` / Ghostscript style, where zero padding precedes each
+    /// EOL so the EOL *starts* on a byte boundary. When `end_of_line` is
+    /// `false`, aligns to a byte boundary before each encoded row (PDF
+    /// `EncodedByteAlign`, TIFF Compression 2 / CCITT RLE).
     /// A Group 4 EOFB (or Group 3 RTC with `end_of_line = false`) may follow
     /// the last row directly or start on the next byte boundary.
     pub rows_are_byte_aligned: bool,
@@ -316,8 +344,11 @@ pub struct DecodeOptions {
     pub allow_eof: bool,
     /// Output bit polarity for [`Decoder::pack_row`] and [`pack_row`].
     ///
-    /// `false` (PDF default): `1 = white, 0 = black`.
-    /// `true`: `1 = black, 0 = white`.
+    /// `false` ([`DecodeOptions::pdf`] / [`DecodeOptions::new`] default):
+    /// `1 = white, 0 = black`.
+    /// `true` ([`DecodeOptions::tiff_rle`] / [`DecodeOptions::tiff_group3`] /
+    /// [`DecodeOptions::tiff_group4`] default): `1 = black, 0 = white`
+    /// (matches TIFF 6.0 `WhiteIsZero` and `libtiff` strip output).
     ///
     /// Does not affect [`Decoder::transitions`], which always uses canonical
     /// white-first CCITT transitions.
@@ -345,6 +376,16 @@ pub struct DecodeOptions {
     /// scans.
     pub stop: StopCheck,
 }
+
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 0: 2D Group 3 coding.
+const T4_OPT_2D: u32 = 0x1;
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 1: uncompressed mode (unsupported).
+const T4_OPT_UNCOMPRESSED: u32 = 0x2;
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 2: `FILLBITS` byte-aligned EOLs.
+const T4_OPT_FILLBITS: u32 = 0x4;
+/// TIFF 6.0 Section 11 `T6Options` (tag 293) bit 1: uncompressed mode (unsupported).
+#[allow(dead_code)]
+const T6_OPT_UNCOMPRESSED: u32 = 0x2;
 
 impl DecodeOptions {
     /// Create strict options for the given encoding mode and dimensions.
@@ -392,6 +433,131 @@ impl DecodeOptions {
             msb_first: true,
             limits: Some(Limits::default()),
             stop: StopCheck::none(),
+        }
+    }
+
+    /// Create options for TIFF Compression = 2 (CCITT 1D Modified Huffman RLE,
+    /// TIFF 6.0 Section 10).
+    ///
+    /// Pass the strip's or tile's actual row count in `rows` (including a
+    /// shorter final strip). Unlike PDF's `/Rows = 0` (unknown height),
+    /// `rows = 0` sets `Some(0)` and decodes zero rows without reading input;
+    /// for unknown-height streams, set `rows = None` with `allow_eof = true` or
+    /// `end_of_block = true`.
+    ///
+    /// Sets [`EncodingMode::Group3_1D`], `rows = Some(rows)`,
+    /// `end_of_line = false`, `rows_are_byte_aligned = true`,
+    /// `end_of_block = false`, `allow_eof = false`, `msb_first = true`
+    /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`
+    /// (TIFF 6.0 / `libtiff` convention: CCITT white = `0` bit, black = `1` bit,
+    /// matching `PhotometricInterpretation = 0` / `WhiteIsZero`), and default
+    /// [`Limits`].
+    pub fn tiff_rle(columns: u32, rows: u32) -> Self {
+        DecodeOptions {
+            columns,
+            rows: Some(rows),
+            encoding: EncodingMode::Group3_1D,
+            rows_are_byte_aligned: true,
+            end_of_line: false,
+            end_of_block: false,
+            allow_eof: false,
+            black_is_1: true,
+            damaged_rows_before_error: 0,
+            msb_first: true,
+            limits: Some(Limits::default()),
+        }
+    }
+
+    /// Create options for TIFF Compression = 3 (CCITT T.4 / Group 3 Fax,
+    /// TIFF 6.0 Section 11 & RFC 3949).
+    ///
+    /// `t4_options` is the value of TIFF tag 292 (`T4Options`; pass `0` when
+    /// the tag is absent):
+    /// - Bit 0 (`0x1`): `0` = [`EncodingMode::Group3_1D`], `1` = [`EncodingMode::Group3_2D`].
+    /// - Bit 1 (`0x2`): uncompressed mode — returns `Err(Error::Unsupported)`.
+    /// - Bit 2 (`0x4`): `FILLBITS` — sets `rows_are_byte_aligned = true`, which
+    ///   accepts both ITU-T T.4 / TIFF `FILLBITS` alignment (EOL *ends* on a
+    ///   byte boundary, plus RFC 3949 `EOL + tag` alignment) and Ghostscript /
+    ///   PDF `EncodedByteAlign` alignment (EOL *starts* on a byte boundary).
+    /// - Bits 3..31: unused per TIFF 6.0 and ignored.
+    ///
+    /// Pass the strip's or tile's actual row count in `rows`. Unlike PDF's
+    /// `/Rows = 0` (unknown height), `rows = 0` sets `Some(0)` and decodes zero
+    /// rows without reading input; for unknown-height / marker-terminated
+    /// streams, set `end_of_block = true` or `rows = None` with
+    /// `allow_eof = true`.
+    ///
+    /// Sets `rows = Some(rows)`, `end_of_line = true`, `end_of_block = false`,
+    /// `allow_eof = false`, `msb_first = true` (`FillOrder = 1`; set `false`
+    /// for `FillOrder = 2`), `black_is_1 = true` (TIFF 6.0 / `libtiff`
+    /// convention: CCITT white = `0` bit, black = `1` bit), and default
+    /// [`Limits`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Unsupported`] if `t4_options` bit 1 (`0x2`, uncompressed
+    /// mode) is set. Use [`Error::into_error`] to convert into `Error<E>` for a
+    /// fallible reader.
+    pub fn tiff_group3(
+        columns: u32,
+        rows: u32,
+        t4_options: u32,
+    ) -> Result<Self, Error<Infallible>> {
+        if (t4_options & T4_OPT_UNCOMPRESSED) != 0 {
+            return Err(Error::Unsupported);
+        }
+        let encoding = if (t4_options & T4_OPT_2D) != 0 {
+            EncodingMode::Group3_2D
+        } else {
+            EncodingMode::Group3_1D
+        };
+        let rows_are_byte_aligned = (t4_options & T4_OPT_FILLBITS) != 0;
+        Ok(DecodeOptions {
+            columns,
+            rows: Some(rows),
+            encoding,
+            rows_are_byte_aligned,
+            end_of_line: true,
+            end_of_block: false,
+            allow_eof: false,
+            black_is_1: true,
+            damaged_rows_before_error: 0,
+            msb_first: true,
+            limits: Some(Limits::default()),
+        })
+    }
+
+    /// Create options for TIFF Compression = 4 (CCITT T.6 / Group 4 Fax,
+    /// TIFF 6.0 Section 11).
+    ///
+    /// Pass the strip's or tile's actual row count in `rows` (including a
+    /// shorter final strip). Unlike PDF's `/Rows = 0` (unknown height),
+    /// `rows = 0` sets `Some(0)` and decodes zero rows without reading input;
+    /// for unknown-height / marker-terminated streams, set `end_of_block = true`
+    /// or `rows = None` with `allow_eof = true`.
+    ///
+    /// Sets [`EncodingMode::Group4`], `rows = Some(rows)`,
+    /// `end_of_line = false`, `rows_are_byte_aligned = false`,
+    /// `end_of_block = false`, `allow_eof = false`, `msb_first = true`
+    /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`
+    /// (TIFF 6.0 / `libtiff` convention: CCITT white = `0` bit, black = `1` bit),
+    /// and default [`Limits`].
+    ///
+    /// If the TIFF IFD sets `T6Options` (tag 293) bit 1 (`0x2`, uncompressed
+    /// mode), reject it at the container layer; any uncompressed escape code in
+    /// the bitstream also returns [`Error::Unsupported`].
+    pub fn tiff_group4(columns: u32, rows: u32) -> Self {
+        DecodeOptions {
+            columns,
+            rows: Some(rows),
+            encoding: EncodingMode::Group4,
+            rows_are_byte_aligned: false,
+            end_of_line: false,
+            end_of_block: false,
+            allow_eof: false,
+            black_is_1: true,
+            damaged_rows_before_error: 0,
+            msb_first: true,
+            limits: Some(Limits::default()),
         }
     }
 }

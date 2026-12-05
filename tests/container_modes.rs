@@ -232,10 +232,148 @@ mod tiff {
     fn group4_geometry_error_at_the_exact_byte_limit() {
         // H(white run 2, black run 4) exceeds the declared width of four.
         let data = pack(&["001", "0111", "011"]);
-        let mut options = DecodeOptions::new(EncodingMode::Group4, WIDTH, Some(1));
-        options.end_of_block = false;
+        let mut options = DecodeOptions::tiff_group4(WIDTH, 1);
         options.limits = Some(Limits::new(Some(u64::from(WIDTH)), Some(data.len())));
         let result = decode(data.into_iter(), options, |_| panic!("unexpected row"));
         assert!(matches!(result, Err(Error::Invalid)), "{:?}", result);
+    }
+
+    #[test]
+    fn tiff_preset_constructors_match_spec_defaults_and_decode_strips() {
+        let cases = [
+            // Compression 2 (TIFF 6.0 §10): Modified Huffman RLE, byte-aligned rows, no EOL.
+            (
+                DecodeOptions::tiff_rle(WIDTH, 2),
+                EncodingMode::Group3_1D,
+                false,
+                true,
+                pack(&[MH_FIRST, "00", MH_SECOND]),
+            ),
+            // Compression 3 (TIFF 6.0 §11), T4Options = 0: 1D, EOLs, unaligned.
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 0).unwrap(),
+                EncodingMode::Group3_1D,
+                true,
+                false,
+                pack(&[EOL, MH_FIRST, EOL, MH_SECOND]),
+            ),
+            // Compression 3, T4Options = 1: 2D, EOLs, unaligned.
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 1).unwrap(),
+                EncodingMode::Group3_2D,
+                true,
+                false,
+                pack(&[EOL, "1", MH_FIRST, EOL, "0", MR_SECOND]),
+            ),
+            // Compression 3, T4Options = 4: 1D, FILLBITS byte-aligned EOLs.
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 4).unwrap(),
+                EncodingMode::Group3_1D,
+                true,
+                true,
+                pack(&["0000", EOL, MH_FIRST, "000000", EOL, MH_SECOND]),
+            ),
+            // Compression 3, T4Options = 5: 2D, FILLBITS byte-aligned EOLs.
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 5).unwrap(),
+                EncodingMode::Group3_2D,
+                true,
+                true,
+                pack(&["0000", EOL, "1", MH_FIRST, "00000", EOL, "0", MR_SECOND]),
+            ),
+            // Compression 3, TIFF-F (RFC 3949) with T4Options = 5.
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 5).unwrap(),
+                EncodingMode::Group3_2D,
+                true,
+                true,
+                pack(&["000", EOL, "1", MH_FIRST, "00000", EOL, "0", MR_SECOND]),
+            ),
+            // Compression 3 with unused higher T4Options bits ignored (matches libtiff).
+            (
+                DecodeOptions::tiff_group3(WIDTH, 2, 0xFFFF_FFF0 | 5).unwrap(),
+                EncodingMode::Group3_2D,
+                true,
+                true,
+                pack(&["0000", EOL, "1", MH_FIRST, "00000", EOL, "0", MR_SECOND]),
+            ),
+            // Compression 4 (TIFF 6.0 §11): Group 4, markerless height-delimited strip.
+            (
+                DecodeOptions::tiff_group4(WIDTH, 2),
+                EncodingMode::Group4,
+                false,
+                false,
+                pack(&[MMR_FIRST, MR_SECOND]),
+            ),
+        ];
+
+        for (base_opts, expected_encoding, expected_eol, expected_aligned, data) in cases {
+            assert_eq!(base_opts.encoding, expected_encoding);
+            assert_eq!(base_opts.end_of_line, expected_eol);
+            assert_eq!(base_opts.rows_are_byte_aligned, expected_aligned);
+            assert!(!base_opts.end_of_block);
+            assert!(!base_opts.allow_eof);
+            assert!(base_opts.black_is_1);
+            assert!(base_opts.msb_first);
+            assert_eq!(base_opts.damaged_rows_before_error, 0);
+            assert_eq!(base_opts.rows, Some(2));
+            assert_eq!(base_opts.limits, Some(Limits::default()));
+
+            for msb_first in [true, false] {
+                let strip: Vec<u8> = if msb_first {
+                    data.clone()
+                } else {
+                    data.iter().map(|byte| byte.reverse_bits()).collect()
+                };
+                let mut opts = base_opts.clone();
+                opts.msb_first = msb_first;
+                assert_rows(&strip, opts.clone());
+
+                // Verify pack_row uses TIFF WhiteIsZero polarity (0 = white, 1 = black,
+                // unused tail bits filled with white = 0).
+                let mut dec =
+                    Decoder::new(strip.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
+                let mut packed = [0u8; 1];
+                assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+                dec.pack_row(&mut packed);
+                assert_eq!(packed, [0b0011_0000]); // [W, W, B, B]
+                assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+                dec.pack_row(&mut packed);
+                assert_eq!(packed, [0b0001_0000]); // [W, W, W, B]
+                assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+            }
+        }
+    }
+
+    #[test]
+    fn tiff_group3_rejects_uncompressed_t4_options_bit() {
+        for t4_options in [0x2, 0x3, 0x6, 0x7, 0x8000_0002] {
+            let err = DecodeOptions::tiff_group3(WIDTH, 2, t4_options).unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported),
+                "t4_options={:#x}",
+                t4_options
+            );
+            let mapped: Error<std::io::Error> = err.into_error();
+            assert!(matches!(mapped, Error::Unsupported));
+        }
+    }
+
+    #[test]
+    fn error_map_reader_preserves_variants() {
+        let io_err: Error<&str> = Error::Reader("boom");
+        assert!(matches!(io_err.map_reader(|s| s.len()), Error::Reader(4)));
+        assert!(matches!(
+            Error::<&str>::Invalid.map_reader(|s| s.len()),
+            Error::Invalid
+        ));
+        assert!(matches!(
+            Error::<&str>::Unsupported.map_reader(|s| s.len()),
+            Error::Unsupported
+        ));
+        assert!(matches!(
+            Error::<&str>::LimitExceeded.map_reader(|s| s.len()),
+            Error::LimitExceeded
+        ));
     }
 }

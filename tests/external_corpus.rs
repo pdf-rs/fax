@@ -74,25 +74,14 @@ fn try_decode_tiff(path: &Path) -> Result<(u32, u32, Vec<Vec<u32>>), String> {
     let (strip, width, height, compression, t4_options, fill_order_lsb) =
         read_ccitt_tiff(path).ok_or_else(|| format!("failed to read TIFF: {}", path.display()))?;
 
-    let (encoding, end_of_line, rows_are_byte_aligned) = match compression {
-        4 => (EncodingMode::Group4, false, false),
-        3 => {
-            let mode = if (t4_options & 1) != 0 {
-                EncodingMode::Group3_2D
-            } else {
-                EncodingMode::Group3_1D
-            };
-            (mode, true, (t4_options & 4) != 0)
-        }
-        2 => (EncodingMode::Group3_1D, false, true),
+    let mut opts = match compression {
+        4 => DecodeOptions::tiff_group4(width, height),
+        3 => DecodeOptions::tiff_group3(width, height, t4_options)
+            .map_err(|e| format!("invalid T4Options {}: {}", t4_options, e))?,
+        2 => DecodeOptions::tiff_rle(width, height),
         _ => return Err(format!("unsupported compression: {}", compression)),
     };
-
-    let mut opts = DecodeOptions::new(encoding, width, Some(height));
     opts.msb_first = !fill_order_lsb;
-    opts.end_of_line = end_of_line;
-    opts.rows_are_byte_aligned = rows_are_byte_aligned;
-    opts.end_of_block = false;
 
     let mut lines = Vec::new();
     decode(strip.iter().copied(), opts, |t| lines.push(t.to_vec())).map_err(|e| {
@@ -116,9 +105,8 @@ fn pillow_g4_fillorder_lsb() {
     assert_eq!(compression, 4);
     assert!(fill_order_lsb);
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(height));
+    let mut opts = DecodeOptions::tiff_group4(width, height);
     opts.msb_first = false;
-    opts.end_of_block = false;
 
     let mut pbm = Vec::new();
     write!(pbm, "P4\n{} {}\n", width, height).unwrap();
@@ -145,8 +133,7 @@ fn pillow_hopper_g4() {
     assert_eq!(compression, 4);
     assert!(!fill_order_lsb);
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(height));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::tiff_group4(width, height);
 
     let mut pbm = Vec::new();
     write!(pbm, "P4\n{} {}\n", width, height).unwrap();
@@ -174,8 +161,7 @@ fn pillow_crash_g4_0da0() {
         read_ccitt_tiff(&path).unwrap();
     assert_eq!(compression, 4);
     assert!(!fill_order_lsb);
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(height));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::tiff_group4(width, height);
     let res = decode(strip.iter().copied(), opts, |_| {});
     assert!(
         matches!(res, Err(Error::Invalid)),
@@ -198,8 +184,7 @@ fn pillow_crash_g4_74d2() {
     let data = read_hex_fixture("pillow/crash-g4-74d2.tif.hex");
     let strip = &data[8..8 + 0x023a];
     for (w, h) in [(88u32, 590u32), (590, 88)] {
-        let mut opts = DecodeOptions::new(EncodingMode::Group4, w, Some(h));
-        opts.end_of_block = false;
+        let opts = DecodeOptions::tiff_group4(w, h);
         let res = decode(strip.iter().copied(), opts, |_| {});
         assert!(
             matches!(res, Ok(()) | Err(Error::Invalid) | Err(Error::Unsupported)),
@@ -221,11 +206,8 @@ fn pillow_g3_no_eol() {
         read_ccitt_tiff(&path).unwrap();
     assert_eq!(compression, 2, "expected CCITT RLE (compression=2)");
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, width, Some(height));
+    let mut opts = DecodeOptions::tiff_rle(width, height);
     opts.msb_first = !fill_order_lsb;
-    opts.rows_are_byte_aligned = true;
-    opts.end_of_line = false;
-    opts.end_of_block = false;
 
     let mut pbm = Vec::new();
     write!(pbm, "P4\n{} {}\n", width, height).unwrap();
@@ -319,104 +301,79 @@ fn libtiff_pillow_imagemagick_real_strips_19x6() {
     };
     let expected_top19 = mask_19(&raw_b1);
 
-    let cases: &[(&str, &str, EncodingMode, bool, bool, bool)] = &[
+    let cases: &[(&str, &str, DecodeOptions, bool)] = &[
         (
             "libtiff_g3_1d",
             "tiff/strip19x6-libtiff-g3-1d.raw.hex",
-            EncodingMode::Group3_1D,
-            true,
-            false,
+            DecodeOptions::tiff_group3(19, 6, 0).unwrap(),
             true,
         ),
         (
             "libtiff_g3_1d_fill",
             "tiff/strip19x6-libtiff-g3-1d-fill.raw.hex",
-            EncodingMode::Group3_1D,
-            true,
-            true,
+            DecodeOptions::tiff_group3(19, 6, 4).unwrap(),
             true,
         ),
         (
             "libtiff_g3_1d_lsb",
             "tiff/strip19x6-libtiff-g3-1d-lsb.raw.hex",
-            EncodingMode::Group3_1D,
-            true,
-            false,
+            DecodeOptions::tiff_group3(19, 6, 0).unwrap(),
             false,
         ),
         (
             "libtiff_g3_2d",
             "tiff/strip19x6-libtiff-g3-2d.raw.hex",
-            EncodingMode::Group3_2D,
-            true,
-            false,
+            DecodeOptions::tiff_group3(19, 6, 1).unwrap(),
             true,
         ),
         (
             "libtiff_g3_2d_fill",
             "tiff/strip19x6-libtiff-g3-2d-fill.raw.hex",
-            EncodingMode::Group3_2D,
-            true,
-            true,
+            DecodeOptions::tiff_group3(19, 6, 5).unwrap(),
             true,
         ),
         (
             "libtiff_g3_2d_lsb",
             "tiff/strip19x6-libtiff-g3-2d-lsb.raw.hex",
-            EncodingMode::Group3_2D,
-            true,
-            false,
+            DecodeOptions::tiff_group3(19, 6, 1).unwrap(),
             false,
         ),
         (
             "libtiff_g4",
             "tiff/strip19x6-libtiff-g4.raw.hex",
-            EncodingMode::Group4,
-            false,
-            false,
+            DecodeOptions::tiff_group4(19, 6),
             true,
         ),
         (
             "libtiff_g4_lsb",
             "tiff/strip19x6-libtiff-g4-lsb.raw.hex",
-            EncodingMode::Group4,
-            false,
-            false,
+            DecodeOptions::tiff_group4(19, 6),
             false,
         ),
         (
             "pil_comp2_rle",
             "tiff/strip19x6-pillow-comp2-rle.raw.hex",
-            EncodingMode::Group3_1D,
-            false,
-            true,
+            DecodeOptions::tiff_rle(19, 6),
             true,
         ),
         (
             "magick_g4",
             "tiff/strip19x6-imagemagick-g4.raw.hex",
-            EncodingMode::Group4,
-            false,
-            false,
+            DecodeOptions::tiff_group4(19, 6),
             true,
         ),
         (
             "magick_fax",
             "tiff/strip19x6-imagemagick-fax.raw.hex",
-            EncodingMode::Group3_1D,
-            true,
-            true,
+            DecodeOptions::tiff_group3(19, 6, 4).unwrap(),
             true,
         ),
     ];
 
-    for &(name, fixture, encoding, eol, align, msb_first) in cases {
+    for (name, fixture, base_opts, msb_first) in cases {
         let strip = read_hex_fixture(fixture);
-        let mut opts = DecodeOptions::new(encoding, 19, Some(6));
-        opts.end_of_line = eol;
-        opts.rows_are_byte_aligned = align;
-        opts.end_of_block = false;
-        opts.msb_first = msb_first;
+        let mut opts = base_opts.clone();
+        opts.msb_first = *msb_first;
         opts.black_is_1 = false;
         opts.limits = Some(Limits::new(Some(19 * 6), Some(strip.len())));
         let (rows, packed) = decode_packed_all(&strip, opts);
