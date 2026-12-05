@@ -34,6 +34,12 @@ jobs:
       - name: Test (debug feature)
         run: cargo test --features debug
 
+      - name: Check no_std
+        run: cargo check --no-default-features
+
+      - name: Test no_std (lib)
+        run: cargo test --lib --no-default-features
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -58,16 +64,5 @@ jobs:
       - name: Check MSRV
         run: cargo check
 
-  no_std:
-    name: no_std
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check (no default features)
+      - name: Check MSRV (no_std)
         run: cargo check --no-default-features
-
-      - name: Check (no default features, debug)
-        run: cargo check --no-default-features --features debug

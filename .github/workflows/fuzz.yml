@@ -25,10 +25,10 @@ jobs:
       matrix:
         target:
           - fuzz_roundtrip_g4
+          - fuzz_decode_g3
           - fuzz_decode_unified
           - fuzz_diff_oracles
           - fuzz_structured_tokens
-          - fuzz_decode_g3
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

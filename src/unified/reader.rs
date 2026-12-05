@@ -181,14 +181,11 @@ impl<R: ByteSource> UnifiedReader<R> {
         self.valid
     }
 
-    /// Cap hot-loop lookahead to 16 bits near the end of a markerless
-    /// height-delimited image (`remaining_rows <= 24`) so the decode loops
-    /// stop prefetching more than the baseline 16-bit window.
-    ///
-    /// This bounds the refill path only. The 24/26-bit marker peeks
-    /// (`peek_u32` in `prepare_row` and `is_direct_g3_rtc`) go through
-    /// [`Self::fill_to`] and are not capped: they run once per row boundary,
-    /// and `bytes_used()` subtracts whatever they leave buffered.
+    /// Cap hot scanline decode refills to 16 bits near the end of a markerless
+    /// height-delimited image (`remaining_rows <= 24`) so inner row loops stay
+    /// within the baseline 16-bit lookahead window. Marker peeks in
+    /// `prepare_row` / `is_direct_g3_rtc` may still pull up to 24–26 bits via
+    /// `peek_u32` / `fill_to` when checking for EOFB or RTC.
     #[inline]
     pub(super) fn cap_lookahead_16(&mut self) {
         self.hot_refill_bits = 16;
@@ -251,13 +248,44 @@ impl<R: ByteSource> UnifiedReader<R> {
         Ok((buf, valid))
     }
 
+    /// Inline 8-byte bulk refill for `SliceInput` under `RefillMode::Checked`
+    /// (`max_input_bytes` and/or `StopCheck` active).
+    ///
+    /// Runs whenever 8 bytes stay strictly inside `max_bytes` and strictly
+    /// before the next 4,096-byte `StopCheck` boundary; falls back to the
+    /// byte-by-byte loop at the exact 4,096-byte cadence and within the final
+    /// 7 bytes of `max_bytes` or EOF.
+    #[inline(always)]
+    fn try_fill_checked_slice(&mut self, valid: u8, stop: &StopCheck) -> Option<(u64, u8)> {
+        let byte_pos = self.bytes_read - u64::from((valid + 7) >> 3);
+        let end_pos = byte_pos.checked_add(8)?;
+        if let Some(max) = self.max_bytes {
+            if end_pos > max {
+                return None;
+            }
+        }
+        if stop.may_stop() {
+            let next_stop =
+                (self.bytes_read & !STOP_CHECK_BYTE_MASK).saturating_add(STOP_CHECK_BYTE_MASK + 1);
+            if end_pos >= next_stop {
+                return None;
+            }
+        }
+        let bp = usize::try_from(byte_pos).ok()?;
+        let (word, new_pos) = self.read.load_u64_bulk(bp, self.reverse_bits)?;
+        let bit_in_byte = (64 - valid) & 7;
+        self.bytes_read = new_pos as u64;
+        Some((word << bit_in_byte, 64 - bit_in_byte))
+    }
+
     /// Fast inline hot-loop refill taking `(buf, valid)` by value so LLVM keeps
     /// them in CPU registers with zero stack spills.
     ///
     /// For [`SliceInput`], performs a single 8-byte `u64::from_be_bytes` (or
     /// `u64::from_le_bytes().reverse_bits()`) load yielding `57..=64` valid
-    /// bits. For general iterators, pulls until `valid >= 24` when at least 24
-    /// stream bits are guaranteed to follow, or caps to 16 bits near markerless
+    /// bits (including in `Checked` mode when inside budget and stop boundaries).
+    /// For general iterators, pulls until `valid >= 24` when at least 24 stream
+    /// bits are guaranteed to follow, or caps to 16 bits near markerless
     /// boundaries.
     #[inline(always)]
     pub(super) fn refill_hot_regs(
@@ -269,7 +297,14 @@ impl<R: ByteSource> UnifiedReader<R> {
         match self.mode {
             RefillMode::FastMsb => self.fill_fast::<false>(buf, valid, 24),
             RefillMode::FastLsb => self.fill_fast::<true>(buf, valid, 24),
-            RefillMode::Checked => self.refill_hot_cold(buf, valid, stop),
+            RefillMode::Checked => {
+                if R::IS_SLICE && !self.eof && !self.budget_blocked {
+                    if let Some(res) = self.try_fill_checked_slice(valid, stop) {
+                        return Ok(res);
+                    }
+                }
+                self.refill_hot_cold(buf, valid, stop)
+            }
         }
     }
 
@@ -441,16 +476,12 @@ impl<R: ByteSource> UnifiedReader<R> {
     }
 
     /// Exact number of input bytes used up to the current position (excluding
-    /// unread lookahead bytes still buffered in `buf`, and the single probe
-    /// byte dropped at `max_input_bytes`, which is pulled but never decoded).
+    /// unread lookahead bytes still buffered in `buf` and any single EOF-probe
+    /// byte pulled past `max_input_bytes`).
     #[inline]
     pub(super) fn bytes_used(&self) -> usize {
-        let lookahead = u64::from(self.valid / 8);
-        let probed = u64::from(self.saw_byte_past_budget);
-        let used = self
-            .bytes_read
-            .saturating_sub(lookahead)
-            .saturating_sub(probed);
+        let unconsumed = u64::from(self.valid / 8) + u64::from(self.saw_byte_past_budget);
+        let used = self.bytes_read.saturating_sub(unconsumed);
         usize::try_from(used).unwrap_or(usize::MAX)
     }
 
@@ -493,15 +524,7 @@ impl<R: ByteSource> UnifiedReader<R> {
 
         while !self.eof && self.buffered_bits_all_zero() {
             if self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-                // A byte beyond the budget means the rest of the stream is
-                // unavailable, so this is truncation at a clean boundary
-                // rather than a clean end. Decoding the zero tail instead
-                // would report damage that is not in the data.
-                return if self.probe_eof_at_budget()? {
-                    Ok(true)
-                } else {
-                    Err(Error::LimitExceeded)
-                };
+                return self.probe_eof_at_budget();
             }
             if self.valid > 56 {
                 self.consume_no_fill(8);
@@ -534,18 +557,12 @@ impl<R: ByteSource> UnifiedReader<R> {
 
     /// True when all buffered bits after the next single bit are zero and the
     /// underlying stream is at genuine EOF (used for partial 2D RTC at EOF).
-    /// A byte beyond `max_input_bytes` is truncation, so it returns
-    /// [`Error::LimitExceeded`] instead of `false`.
     pub(super) fn at_clean_eof_after_one_bit(&mut self) -> Result<bool, Error<R::Error>> {
         if self.valid == 0 || (self.buf << 1) != 0 {
             return Ok(false);
         }
         if !self.eof && self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-            return if self.probe_eof_at_budget()? {
-                Ok(true)
-            } else {
-                Err(Error::LimitExceeded)
-            };
+            return self.probe_eof_at_budget();
         }
         Ok(self.eof && !self.budget_blocked)
     }

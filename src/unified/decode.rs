@@ -121,12 +121,6 @@ where
                 len = (entry >> 12) as u8;
             }
             if len == 0 {
-                // An unresolved entry is only conclusive once the bits that
-                // could still resolve it have been seen: EOL is 12 bits, the
-                // longest white code is 12 bits, the longest black code 13.
-                // `missing_bits_error` maps a byte budget that ran out to
-                // `LimitExceeded` (retryable with more input) and a genuine
-                // end of data to `Invalid`.
                 let err = match entry {
                     EOL if valid < 12 => reader.missing_bits_error(),
                     EOL => Error::Invalid,

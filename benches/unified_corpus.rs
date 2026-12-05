@@ -59,7 +59,7 @@ fn corpus_root() -> PathBuf {
     if let Some(dir) = env::var_os("FAX_BENCH_CORPUS") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = env::args().nth(1) {
+    if let Some(dir) = env::args().skip(1).find(|arg| !arg.starts_with('-')) {
         return PathBuf::from(dir);
     }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("test-files")
@@ -235,7 +235,12 @@ fn main() {
 
         // One checked pass: all entry points must agree on the row count.
         let expected = rows_decode_slice(data, &opts);
-        assert_eq!(rows_decoder_slice(data, &opts), expected, "{}", fixture.name);
+        assert_eq!(
+            rows_decoder_slice(data, &opts),
+            expected,
+            "{}",
+            fixture.name
+        );
         assert_eq!(rows_decode_iter(data, &opts), expected, "{}", fixture.name);
         assert_eq!(rows_decoder_iter(data, &opts), expected, "{}", fixture.name);
         assert!(expected > 0, "{} decoded no rows", fixture.name);

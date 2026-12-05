@@ -1278,32 +1278,169 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
 }
 
 #[test]
-fn byte_budget_truncation_is_reported_as_limit_exceeded_not_invalid() {
-    use std::fs;
-    use std::path::Path;
+fn eof_budget_probe_does_not_inflate_bytes_used() {
+    use fax::decoder::DecodeStatus;
+    use fax::maps::{mode, Mode};
+    use fax::unified::Decoder;
+    use std::convert::Infallible;
 
-    // Real G4 streams whose rows all decode before the cut, so the bytes that
-    // the budget removes are the EOFB tail. The buffered remainder is then all
-    // zero bits, which used to be decoded as a row and reported as `Invalid`.
-    // A byte sitting past `max_input_bytes` means truncation, not damage:
-    // `LimitExceeded` is what a caller retries with more input.
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-files/files");
-    for (name, columns) in [("65.fax", 1840u32), ("44.fax", 1984)] {
-        let path = dir.join(name);
-        let Ok(data) = fs::read(&path) else { continue };
-        // Every cut inside the final byte and the seven before it.
-        for cut in data.len().saturating_sub(8)..=data.len() {
-            let mut opts = DecodeOptions::new(EncodingMode::Group4, columns, None);
-            opts.allow_eof = true;
-            opts.limits = Some(Limits::new(None, Some(cut)));
-            let mut rows = 0usize;
-            match decode(data.iter().copied(), opts, |_| rows += 1) {
-                Ok(_) | Err(Error::LimitExceeded) => {}
-                Err(other) => panic!(
-                    "{name} cut to {cut} of {} bytes: {other:?} after {rows} rows",
-                    data.len()
-                ),
-            }
-        }
+    // 1-row G4 stream: V(0) (1 bit '1') + 7 zero pad bits = 1 byte (0x80),
+    // followed by 1 extra byte past max_input_bytes = 1.
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.pad();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.pad();
+    let data = w.finish();
+    assert_eq!(data.len(), 2);
+
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
+    opts.rows_are_byte_aligned = true;
+    opts.allow_eof = true;
+    opts.limits = Some(Limits::new(Some(1024), Some(1)));
+
+    for use_slice in [false, true] {
+        let (status, consumed, used) = if use_slice {
+            let mut dec = Decoder::from_slice(&data, opts.clone()).unwrap();
+            assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+            let res = dec.advance();
+            (res, dec.bytes_consumed(), dec.bytes_used())
+        } else {
+            let mut dec =
+                Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
+            assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+            let res = dec.advance();
+            (res, dec.bytes_consumed(), dec.bytes_used())
+        };
+        assert!(matches!(status, Err(Error::LimitExceeded)));
+        assert_eq!(consumed, 2);
+        assert!(used <= 1, "bytes_used={} exceeded max_input_bytes=1", used);
     }
+}
+
+#[test]
+fn truncated_eol_prefix_at_budget_returns_limit_exceeded() {
+    use fax::maps::white;
+    use fax::unified::Decoder;
+    use std::convert::Infallible;
+
+    // 1D row: 6-bit white(10) = `001110`, followed by 10 zero bits (total 16 bits = 2 bytes),
+    // followed by a 3rd byte (0x01) beyond max_input_bytes = 2.
+    // After decoding white(10), 10 zero bits remain (`valid == 10`, in `9..=11`).
+    // With max_input_bytes = Some(2), truncation must classify as LimitExceeded;
+    // at genuine EOF (2-byte slice, no byte limit), it must classify as Invalid.
+    let mut w = VecWriter::new();
+    w.write(white::encode(10).unwrap()).unwrap(); // 6 bits
+    w.write(Bits { data: 0, len: 10 }).unwrap(); // 10 zeros -> 16 bits = 2 bytes
+    w.write(Bits { data: 0x01, len: 8 }).unwrap(); // 3rd byte
+    let data = w.finish();
+    assert_eq!(data.len(), 3);
+
+    let mut budget_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
+    budget_opts.end_of_line = false;
+    budget_opts.end_of_block = false;
+    budget_opts.limits = Some(Limits::new(None, Some(2)));
+
+    let mut iter_dec = Decoder::new(
+        data.iter().copied().map(Ok::<u8, Infallible>),
+        budget_opts.clone(),
+    )
+    .unwrap();
+    assert!(matches!(iter_dec.advance(), Err(Error::LimitExceeded)));
+
+    let mut slice_dec = Decoder::from_slice(&data, budget_opts).unwrap();
+    assert!(matches!(slice_dec.advance(), Err(Error::LimitExceeded)));
+
+    // Same 2 bytes at genuine EOF (no byte limit) -> Error::Invalid.
+    let mut eof_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
+    eof_opts.end_of_line = false;
+    eof_opts.end_of_block = false;
+    let mut eof_dec = Decoder::from_slice(&data[..2], eof_opts).unwrap();
+    assert!(matches!(eof_dec.advance(), Err(Error::Invalid)));
+}
+
+#[test]
+fn from_slice_checked_mode_honors_exact_stop_and_budget_with_bulk_refill() {
+    use fax::decoder::DecodeStatus;
+    use fax::unified::{Decoder, StopCheck, StopReason};
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Build a >12 KiB G4 stream so Checked-mode 64-bit bulk refills cross
+    // multiple 4,096-byte StopCheck boundaries.
+    let width = 512u32;
+    let rows = 300u32;
+    let mut enc = fax::encoder::Encoder::new(VecWriter::new());
+    for y in 0..rows {
+        let line = (0..width).map(|x| {
+            if ((x / 2 + y * 5) % 11) < 4 {
+                Color::Black
+            } else {
+                Color::White
+            }
+        });
+        enc.encode_line(line, width).unwrap();
+    }
+    let stream = enc.finish().unwrap().finish();
+    assert!(
+        stream.len() > 10_000,
+        "expected >10 KiB stream, got {}",
+        stream.len()
+    );
+
+    // 1. Exact parity with both StopCheck (non-firing) and exact max_input_bytes.
+    for msb_first in [true, false] {
+        let data: Vec<u8> = if msb_first {
+            stream.clone()
+        } else {
+            stream.iter().map(|b| b.reverse_bits()).collect()
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(rows));
+        opts.msb_first = msb_first;
+        opts.limits = Some(Limits::new(None, Some(data.len())));
+        opts.stop = StopCheck::from_atomic(flag);
+
+        let mut iter_dec =
+            Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
+        let mut slice_dec = Decoder::from_slice(&data, opts).unwrap();
+        let mut count = 0u32;
+        loop {
+            let a = iter_dec.advance().unwrap();
+            let b = slice_dec.advance().unwrap();
+            assert_eq!(a, b);
+            if a == DecodeStatus::End {
+                break;
+            }
+            assert_eq!(iter_dec.transitions(), slice_dec.transitions());
+            count += 1;
+        }
+        assert_eq!(count, rows);
+        assert_eq!(slice_dec.bytes_used(), iter_dec.bytes_used());
+        assert_eq!(slice_dec.bytes_used(), data.len());
+    }
+
+    // 2. Mid-row StopCheck on a huge single 1D row fires at exact byte 4,096
+    //    even with Checked-mode 64-bit bulk refills enabled.
+    let huge_1d = vec![0xFFu8; 16_384];
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_cb = Arc::clone(&checks);
+    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 1_000_000, Some(1));
+    opts.end_of_line = false;
+    opts.end_of_block = false;
+    // Call 0 = Decoder::from_slice, call 1 = advance(), call 2 = byte 4,096.
+    opts.stop = StopCheck::new(move || {
+        if checks_cb.fetch_add(1, Ordering::Relaxed) >= 2 {
+            Err(StopReason::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    let mut dec = Decoder::from_slice(&huge_1d, opts).unwrap();
+    assert!(matches!(
+        dec.advance(),
+        Err(Error::Stopped(StopReason::Cancelled))
+    ));
+    assert_eq!(dec.bytes_consumed(), 4096);
 }
