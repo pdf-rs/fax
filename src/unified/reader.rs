@@ -182,8 +182,13 @@ impl<R: ByteSource> UnifiedReader<R> {
     }
 
     /// Cap hot-loop lookahead to 16 bits near the end of a markerless
-    /// height-delimited image (`remaining_rows <= 24`) so we never prefetch
-    /// further than the baseline 16-bit window.
+    /// height-delimited image (`remaining_rows <= 24`) so the decode loops
+    /// stop prefetching more than the baseline 16-bit window.
+    ///
+    /// This bounds the refill path only. The 24/26-bit marker peeks
+    /// (`peek_u32` in `prepare_row` and `is_direct_g3_rtc`) go through
+    /// [`Self::fill_to`] and are not capped: they run once per row boundary,
+    /// and `bytes_used()` subtracts whatever they leave buffered.
     #[inline]
     pub(super) fn cap_lookahead_16(&mut self) {
         self.hot_refill_bits = 16;
@@ -436,10 +441,16 @@ impl<R: ByteSource> UnifiedReader<R> {
     }
 
     /// Exact number of input bytes used up to the current position (excluding
-    /// unread lookahead bytes still buffered in `buf`).
+    /// unread lookahead bytes still buffered in `buf`, and the single probe
+    /// byte dropped at `max_input_bytes`, which is pulled but never decoded).
     #[inline]
     pub(super) fn bytes_used(&self) -> usize {
-        let used = self.bytes_read.saturating_sub(u64::from(self.valid / 8));
+        let lookahead = u64::from(self.valid / 8);
+        let probed = u64::from(self.saw_byte_past_budget);
+        let used = self
+            .bytes_read
+            .saturating_sub(lookahead)
+            .saturating_sub(probed);
         usize::try_from(used).unwrap_or(usize::MAX)
     }
 
@@ -482,7 +493,15 @@ impl<R: ByteSource> UnifiedReader<R> {
 
         while !self.eof && self.buffered_bits_all_zero() {
             if self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-                return self.probe_eof_at_budget();
+                // A byte beyond the budget means the rest of the stream is
+                // unavailable, so this is truncation at a clean boundary
+                // rather than a clean end. Decoding the zero tail instead
+                // would report damage that is not in the data.
+                return if self.probe_eof_at_budget()? {
+                    Ok(true)
+                } else {
+                    Err(Error::LimitExceeded)
+                };
             }
             if self.valid > 56 {
                 self.consume_no_fill(8);
@@ -515,12 +534,18 @@ impl<R: ByteSource> UnifiedReader<R> {
 
     /// True when all buffered bits after the next single bit are zero and the
     /// underlying stream is at genuine EOF (used for partial 2D RTC at EOF).
+    /// A byte beyond `max_input_bytes` is truncation, so it returns
+    /// [`Error::LimitExceeded`] instead of `false`.
     pub(super) fn at_clean_eof_after_one_bit(&mut self) -> Result<bool, Error<R::Error>> {
         if self.valid == 0 || (self.buf << 1) != 0 {
             return Ok(false);
         }
         if !self.eof && self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-            return self.probe_eof_at_budget();
+            return if self.probe_eof_at_budget()? {
+                Ok(true)
+            } else {
+                Err(Error::LimitExceeded)
+            };
         }
         Ok(self.eof && !self.budget_blocked)
     }

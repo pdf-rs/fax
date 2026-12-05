@@ -57,3 +57,17 @@ jobs:
 
       - name: Check MSRV
         run: cargo check
+
+  no_std:
+    name: no_std
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check (no default features)
+        run: cargo check --no-default-features
+
+      - name: Check (no default features, debug)
+        run: cargo check --no-default-features --features debug
