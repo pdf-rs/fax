@@ -524,7 +524,15 @@ impl<R: ByteSource> UnifiedReader<R> {
 
         while !self.eof && self.buffered_bits_all_zero() {
             if self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-                return self.probe_eof_at_budget();
+                // A byte beyond the budget means the rest of the stream is
+                // unavailable, so this is truncation at a clean boundary
+                // rather than a clean end. Decoding the zero tail instead
+                // would report damage that is not in the data.
+                return if self.probe_eof_at_budget()? {
+                    Ok(true)
+                } else {
+                    Err(Error::LimitExceeded)
+                };
             }
             if self.valid > 56 {
                 self.consume_no_fill(8);
@@ -562,7 +570,12 @@ impl<R: ByteSource> UnifiedReader<R> {
             return Ok(false);
         }
         if !self.eof && self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
-            return self.probe_eof_at_budget();
+            // A byte beyond `max_input_bytes` is truncation, not damage.
+            return if self.probe_eof_at_budget()? {
+                Ok(true)
+            } else {
+                Err(Error::LimitExceeded)
+            };
         }
         Ok(self.eof && !self.budget_blocked)
     }
