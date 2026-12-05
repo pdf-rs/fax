@@ -21,9 +21,9 @@
 //! - [`StopCheck::maybe`] / [`StopCheck::maybe_flag`] — skips the `Arc`
 //!   allocation when `None` (pairs naturally with `may_stop().then(...)`).
 
-use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use alloc::sync::Arc;
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Owned cooperative-cancellation check.
 ///
@@ -208,4 +208,5 @@ impl fmt::Display for StopReason {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for StopReason {}
