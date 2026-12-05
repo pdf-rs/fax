@@ -12,9 +12,11 @@ exclude = ["T-REC-T.6-198811-I!!PDF-E.pdf", ".vscode/*", ".gitignore", "test-fil
 
 [features]
 debug = []
+enough = ["dep:enough"]
 generate_bitmaps = ["dep:fax_derive"]
 
 [dependencies]
+enough = { version = "0.4", optional = true }
 fax_derive = { version = "0.2.1", path = "derive", optional=true }
 
 [dev-dependencies]

@@ -3,7 +3,13 @@
 use crate::decoder::DecodeError;
 use crate::BitReader;
 
-use super::Error;
+use super::{Error, NoStop, StopCheck};
+
+/// Check cooperative cancellation every 4,096 bytes pulled from the input
+/// iterator (~0.1–0.5 ms of CCITT decoding), keeping inner-loop overhead
+/// negligible while guaranteeing sub-millisecond cancellation on huge
+/// scanlines or damaged-row resync scans.
+const STOP_CHECK_BYTE_MASK: usize = 4095;
 
 /// Bit reader for the unified decoder that enforces `max_input_bytes` before
 /// pulling any byte (including lookahead) and tracks trailing consumed zero
@@ -39,7 +45,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
             budget_blocked: false,
         };
         if prefill {
-            reader.fill_to(16)?;
+            reader.fill_to(16, &NoStop)?;
         }
         Ok(reader)
     }
@@ -48,7 +54,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
         self.valid
     }
 
-    pub(super) fn fill_to(&mut self, min_bits: u8) -> Result<(), Error<E>> {
+    pub(super) fn fill_to(&mut self, min_bits: u8, stop: &impl StopCheck) -> Result<(), Error<E>> {
         while self.valid < min_bits && !self.eof && !self.budget_blocked {
             if self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
                 self.budget_blocked = true;
@@ -64,6 +70,9 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
                     self.partial = (self.partial << 8) | u64::from(byte);
                     self.valid += 8;
                     self.bytes_read += 1;
+                    if (self.bytes_read & STOP_CHECK_BYTE_MASK) == 0 {
+                        stop.check()?;
+                    }
                 }
                 Some(Err(e)) => return Err(Error::Reader(e)),
                 None => {
@@ -99,9 +108,13 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
         }
     }
 
-    pub(super) fn peek_u32(&mut self, bits: u8) -> Result<Option<u32>, Error<E>> {
+    pub(super) fn peek_u32(
+        &mut self,
+        bits: u8,
+        stop: &impl StopCheck,
+    ) -> Result<Option<u32>, Error<E>> {
         debug_assert!(bits <= 32);
-        self.fill_to(bits)?;
+        self.fill_to(bits, stop)?;
         if self.valid >= bits {
             let shift = self.valid - bits;
             let mask = if bits == 32 {
@@ -140,15 +153,19 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
         self.valid = self.valid.saturating_sub(bits);
     }
 
-    pub(super) fn consume_checked(&mut self, bits: u8) -> Result<(), Error<E>> {
+    pub(super) fn consume_checked(
+        &mut self,
+        bits: u8,
+        stop: &impl StopCheck,
+    ) -> Result<(), Error<E>> {
         self.consume_no_fill(bits);
-        self.fill_to(16)
+        self.fill_to(16, stop)
     }
 
-    pub(super) fn align_to_byte(&mut self) -> Result<(), Error<E>> {
+    pub(super) fn align_to_byte(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
         let n = self.bits_to_byte_boundary();
         if n > 0 {
-            self.consume_checked(n)?;
+            self.consume_checked(n, stop)?;
         }
         Ok(())
     }
@@ -200,7 +217,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
 
     /// True when the underlying iterator has genuinely reached EOF and no `1`
     /// bits remain in the buffered tail (including multi-byte zero tails).
-    pub(super) fn at_clean_eof(&mut self) -> Result<bool, Error<E>> {
+    pub(super) fn at_clean_eof(&mut self, stop: &impl StopCheck) -> Result<bool, Error<E>> {
         if !self.buffered_bits_all_zero() {
             return Ok(false);
         }
@@ -227,6 +244,9 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
                     self.partial = (self.partial << 8) | u64::from(byte);
                     self.valid += 8;
                     self.bytes_read += 1;
+                    if (self.bytes_read & STOP_CHECK_BYTE_MASK) == 0 {
+                        stop.check()?;
+                    }
                 }
                 Some(Err(e)) => return Err(Error::Reader(e)),
                 None => {
@@ -262,26 +282,30 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     }
 
     /// Skip zero fill bits and consume an EOL marker (`>= 11` zero bits followed by `1`).
-    pub(super) fn skip_to_eol(&mut self) -> Result<(), Error<E>> {
-        self.skip_to_eol_inner(true)
+    pub(super) fn skip_to_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+        self.skip_to_eol_inner(true, stop)
     }
 
     /// Like [`UnifiedReader::skip_to_eol`], but does not prefetch past the
     /// terminating `1` bit (used for the final EOL of an RTC).
-    pub(super) fn skip_to_eol_no_fill(&mut self) -> Result<(), Error<E>> {
-        self.skip_to_eol_inner(false)
+    pub(super) fn skip_to_eol_no_fill(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+        self.skip_to_eol_inner(false, stop)
     }
 
-    fn skip_to_eol_inner(&mut self, fill_after_end: bool) -> Result<(), Error<E>> {
+    fn skip_to_eol_inner(
+        &mut self,
+        fill_after_end: bool,
+        stop: &impl StopCheck,
+    ) -> Result<(), Error<E>> {
         let mut zeros: u64 = 0;
         loop {
             if self.valid == 0 {
-                self.fill_to(1)?;
+                self.fill_to(1, stop)?;
             }
             match self.peek(1) {
                 Some(0) => {
                     if fill_after_end {
-                        self.consume_checked(1)?;
+                        self.consume_checked(1, stop)?;
                     } else {
                         self.consume_no_fill(1);
                     }
@@ -289,7 +313,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
                 }
                 Some(1) => {
                     if fill_after_end {
-                        self.consume_checked(1)?;
+                        self.consume_checked(1, stop)?;
                     } else {
                         self.consume_no_fill(1);
                     }
@@ -309,16 +333,16 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     /// Seeds the zero counter from `self.trailing_zeros` so a corrupted row
     /// that consumed leading zeros of its terminating EOL never skips past
     /// that EOL into the following valid row.
-    pub(super) fn resync_to_eol(&mut self) -> Result<(), Error<E>> {
+    pub(super) fn resync_to_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
         let mut zeros: u64 = self.trailing_zeros;
         loop {
             match self.peek(1) {
                 Some(0) => {
-                    self.consume_checked(1)?;
+                    self.consume_checked(1, stop)?;
                     zeros = zeros.saturating_add(1);
                 }
                 Some(1) => {
-                    self.consume_checked(1)?;
+                    self.consume_checked(1, stop)?;
                     if zeros >= 11 {
                         return Ok(());
                     }
@@ -330,32 +354,35 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     }
 }
 
-/// Stack-local `BitReader` adapter that captures reader I/O errors that would
-/// otherwise be converted to `None` by `maps::Entry::find`'s `.ok()?`.
-pub(super) struct ErrorCapturingReader<'a, R, E> {
+/// Stack-local `BitReader` adapter that captures reader I/O and cancellation
+/// errors that would otherwise be converted to `None` by `maps::Entry::find`'s
+/// `.ok()?`.
+pub(super) struct ErrorCapturingReader<'a, R, E, S> {
     reader: &'a mut UnifiedReader<R>,
-    io_error: Option<E>,
+    stop: &'a S,
+    captured_error: Option<Error<E>>,
 }
 
-impl<'a, E, R: Iterator<Item = Result<u8, E>>> ErrorCapturingReader<'a, R, E> {
-    pub(super) fn new(reader: &'a mut UnifiedReader<R>) -> Self {
+impl<'a, E, R: Iterator<Item = Result<u8, E>>, S: StopCheck> ErrorCapturingReader<'a, R, E, S> {
+    pub(super) fn new(reader: &'a mut UnifiedReader<R>, stop: &'a S) -> Self {
         ErrorCapturingReader {
             reader,
-            io_error: None,
+            stop,
+            captured_error: None,
         }
     }
 
-    pub(super) fn take_io_error(&mut self) -> Result<(), Error<E>> {
-        if let Some(e) = self.io_error.take() {
-            Err(Error::Reader(e))
+    pub(super) fn take_captured_error(&mut self) -> Result<(), Error<E>> {
+        if let Some(e) = self.captured_error.take() {
+            Err(e)
         } else {
             Ok(())
         }
     }
 
     pub(super) fn map_decode_error(&mut self, err: DecodeError<()>) -> Error<E> {
-        if let Some(e) = self.io_error.take() {
-            return Error::Reader(e);
+        if let Some(e) = self.captured_error.take() {
+            return e;
         }
         match err {
             DecodeError::Unsupported => Error::Unsupported,
@@ -364,7 +391,9 @@ impl<'a, E, R: Iterator<Item = Result<u8, E>>> ErrorCapturingReader<'a, R, E> {
     }
 }
 
-impl<'a, E, R: Iterator<Item = Result<u8, E>>> BitReader for ErrorCapturingReader<'a, R, E> {
+impl<'a, E, R: Iterator<Item = Result<u8, E>>, S: StopCheck> BitReader
+    for ErrorCapturingReader<'a, R, E, S>
+{
     type Error = ();
 
     fn peek(&self, bits: u8) -> Option<u16> {
@@ -372,10 +401,15 @@ impl<'a, E, R: Iterator<Item = Result<u8, E>>> BitReader for ErrorCapturingReade
     }
 
     fn consume(&mut self, bits: u8) -> Result<(), ()> {
-        match self.reader.consume_checked(bits) {
+        match self.reader.consume_checked(bits, self.stop) {
             Ok(()) => Ok(()),
-            Err(Error::Reader(e)) => {
-                self.io_error = Some(e);
+            Err(err @ Error::Reader(_)) => {
+                self.captured_error = Some(err);
+                Err(())
+            }
+            #[cfg(feature = "enough")]
+            Err(err @ Error::Stopped(_)) => {
+                self.captured_error = Some(err);
                 Err(())
             }
             Err(_) => Err(()),

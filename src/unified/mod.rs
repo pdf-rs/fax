@@ -128,6 +128,8 @@ mod reader;
 mod rtc;
 
 use std::convert::Infallible;
+use std::fmt;
+use std::mem;
 
 use crate::decoder::{
     colored_strict, decode_2d_line, DecodeError, DecodeStatus, Line2dStatus, RunDecode,
@@ -136,6 +138,32 @@ use crate::Color;
 
 use reader::{ErrorCapturingReader, UnifiedReader};
 use rtc::{is_direct_g3_rtc, probe_and_consume_rtc, PrepareOutcome, EOFB};
+
+/// Internal zero-cost cancellation hook (compiled out when `S = NoStop` or
+/// when `enough` is disabled).
+pub(super) trait StopCheck {
+    fn check<E>(&self) -> Result<(), Error<E>>;
+}
+
+pub(super) struct NoStop;
+
+impl StopCheck for NoStop {
+    #[inline(always)]
+    fn check<E>(&self) -> Result<(), Error<E>> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "enough")]
+struct EnoughStop<'a, S: enough::Stop>(&'a S);
+
+#[cfg(feature = "enough")]
+impl<S: enough::Stop> StopCheck for EnoughStop<'_, S> {
+    #[inline(always)]
+    fn check<E>(&self) -> Result<(), Error<E>> {
+        self.0.check().map_err(Error::Stopped)
+    }
+}
 
 /// Error type for the unified decoder.
 #[derive(Debug)]
@@ -149,6 +177,16 @@ pub enum Error<E> {
     Unsupported,
     /// A configured resource limit in [`Limits`] was exceeded.
     LimitExceeded,
+    /// Decoding was stopped via cooperative cancellation (`enough` feature).
+    #[cfg(feature = "enough")]
+    Stopped(enough::StopReason),
+}
+
+#[cfg(feature = "enough")]
+impl<E> From<enough::StopReason> for Error<E> {
+    fn from(reason: enough::StopReason) -> Self {
+        Error::Stopped(reason)
+    }
 }
 
 impl<E> From<DecodeError<E>> for Error<E> {
@@ -161,13 +199,15 @@ impl<E> From<DecodeError<E>> for Error<E> {
     }
 }
 
-impl<E> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E> fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Reader(_) => write!(f, "reader error"),
             Error::Invalid => write!(f, "invalid data"),
             Error::Unsupported => write!(f, "unsupported feature"),
             Error::LimitExceeded => write!(f, "resource limit exceeded"),
+            #[cfg(feature = "enough")]
+            Error::Stopped(reason) => write!(f, "{}", reason),
         }
     }
 }
@@ -414,6 +454,8 @@ pub struct Decoder<R> {
     eol_already_consumed: bool,
     pending_empty_damaged_rows: u8,
     finished: bool,
+    #[cfg(feature = "enough")]
+    stopped: Option<enough::StopReason>,
 }
 
 impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
@@ -470,6 +512,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
             eol_already_consumed: false,
             pending_empty_damaged_rows: 0,
             finished: zero_height_delimited,
+            #[cfg(feature = "enough")]
+            stopped: None,
         })
     }
 
@@ -488,9 +532,42 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// - `Ok(DecodeStatus::End)` means no new row was produced (EOFB/RTC
     ///   reached, row limit satisfied, or clean EOF with `allow_eof = true`).
     pub fn advance(&mut self) -> Result<DecodeStatus, Error<E>> {
+        self.advance_inner(&NoStop)
+    }
+
+    /// Decode the next line with cooperative cancellation (`enough` feature).
+    ///
+    /// Checks `stop` on entry and periodically (every 4,096 input bytes pulled)
+    /// inside wide scanlines, EOL fill skips, and damaged-row resync scans.
+    ///
+    /// If `stop` triggers, returns [`Error::Stopped`] and latches the decoder
+    /// in a terminal stopped state (subsequent calls to `advance` or
+    /// `advance_with_stop` return the same [`Error::Stopped`]; create a new
+    /// [`Decoder`] to retry). [`Decoder::transitions`] and counters remain
+    /// intact at the last committed row.
+    #[cfg(feature = "enough")]
+    pub fn advance_with_stop(&mut self, stop: impl enough::Stop) -> Result<DecodeStatus, Error<E>> {
+        self.advance_inner(&EnoughStop(&stop))
+    }
+
+    fn advance_inner(&mut self, stop: &impl StopCheck) -> Result<DecodeStatus, Error<E>> {
+        #[cfg(feature = "enough")]
+        if let Some(reason) = self.stopped {
+            return Err(Error::Stopped(reason));
+        }
+        let result = self.advance_row_inner(stop);
+        #[cfg(feature = "enough")]
+        if let Err(Error::Stopped(reason)) = result {
+            self.stopped = Some(reason);
+        }
+        result
+    }
+
+    fn advance_row_inner(&mut self, stop: &impl StopCheck) -> Result<DecodeStatus, Error<E>> {
         if self.finished {
             return Ok(DecodeStatus::End);
         }
+        stop.check()?;
 
         // In height-delimited mode (`end_of_block = false`), `rows` caps decoding.
         // In marker-terminated mode (`end_of_block = true`), the EOB marker
@@ -527,7 +604,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         // Handle pre-row alignment, EOL framing, EOB markers (EOFB/RTC), and
         // clean EOF BEFORE enforcing the pixel budget so an image ending right
         // at `max_pixels` terminates cleanly.
-        match self.prepare_row()? {
+        match self.prepare_row(stop)? {
             PrepareOutcome::EndOfBlock => {
                 self.reader.align_eod_in_place();
                 self.finished = true;
@@ -554,21 +631,23 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 .is_some_and(|rows| self.lines_decoded + 1 >= rows);
 
         let mut decode_result = match self.options.encoding {
-            EncodingMode::Group4 => self.decode_2d_row(),
-            EncodingMode::Group3_1D => decode_1d_line(&mut self.reader, &mut self.current, width),
-            EncodingMode::Group3_2D => self.decode_g3_2d_row(),
+            EncodingMode::Group4 => self.decode_2d_row(stop),
+            EncodingMode::Group3_1D => {
+                decode_1d_line(&mut self.reader, &mut self.current, width, stop)
+            }
+            EncodingMode::Group3_2D => self.decode_g3_2d_row(stop),
         };
 
         // When damaged-row recovery is active on a non-final EOL-framed row,
         // verify the row ends cleanly at EOL (or clean EOF under allow_eof)
         // before committing it; trailing overrun bits mark THIS row damaged.
         if decode_result.is_ok() && can_recover && !is_height_last_row {
-            decode_result = self.verify_post_row_eol();
+            decode_result = self.verify_post_row_eol(stop);
         }
 
         match decode_result {
             Ok(()) => {
-                std::mem::swap(&mut self.reference, &mut self.current);
+                mem::swap(&mut self.reference, &mut self.current);
                 self.current.clear();
                 self.prev_row_damaged = false;
                 self.lines_decoded += 1;
@@ -584,7 +663,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                     self.damaged_rows = self.damaged_rows.saturating_add(1);
                     return Err(Error::Invalid);
                 }
-                self.reader.resync_to_eol()?;
+                self.reader.resync_to_eol(stop)?;
                 self.eol_already_consumed = true;
                 self.commit_substituted_damaged_row(next_pixels.expect("checked above"))
             }
@@ -623,11 +702,11 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
 
     /// Check that an EOL (with optional fill/pad bits) or clean EOF follows a
     /// completed EOL-framed row before committing it under recovery mode.
-    fn verify_post_row_eol(&mut self) -> Result<(), Error<E>> {
+    fn verify_post_row_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
         if self.reader.is_eol_ahead() {
             return Ok(());
         }
-        if self.options.allow_eof && self.reader.at_clean_eof()? {
+        if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
             return Ok(());
         }
         if self.options.rows_are_byte_aligned {
@@ -642,24 +721,24 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     }
 
     /// Consume pre-row alignment/EOL framing and detect EOB markers or clean EOF.
-    fn prepare_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_row(&mut self, stop: &impl StopCheck) -> Result<PrepareOutcome, Error<E>> {
         match self.options.encoding {
-            EncodingMode::Group4 => self.prepare_g4_row(),
-            EncodingMode::Group3_1D => self.prepare_g3_row(false),
-            EncodingMode::Group3_2D => self.prepare_g3_row(true),
+            EncodingMode::Group4 => self.prepare_g4_row(stop),
+            EncodingMode::Group3_1D => self.prepare_g3_row(false, stop),
+            EncodingMode::Group3_2D => self.prepare_g3_row(true, stop),
         }
     }
 
-    fn prepare_g4_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
-        if self.options.allow_eof && self.reader.at_clean_eof()? {
+    fn prepare_g4_row(&mut self, stop: &impl StopCheck) -> Result<PrepareOutcome, Error<E>> {
+        if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
             return Ok(PrepareOutcome::EndOfBlock);
         }
 
         if self.lines_decoded > 0 && self.options.rows_are_byte_aligned {
             if self.options.end_of_line {
                 if !self.reader.is_eol_ahead() {
-                    self.reader.align_to_byte()?;
-                    if self.options.allow_eof && self.reader.at_clean_eof()? {
+                    self.reader.align_to_byte(stop)?;
+                    if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                         return Ok(PrepareOutcome::EndOfBlock);
                     }
                 }
@@ -670,25 +749,25 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 // >= 12 zeros).
                 if self.reader.bits_to_byte_boundary() != 0
                     && self.reader.peek(12) == Some(1)
-                    && self.reader.peek_u32(24)? == Some(EOFB)
+                    && self.reader.peek_u32(24, stop)? == Some(EOFB)
                 {
                     self.reader.consume_no_fill(24);
                     return Ok(PrepareOutcome::EndOfBlock);
                 }
-                self.reader.align_to_byte()?;
-                if self.options.allow_eof && self.reader.at_clean_eof()? {
+                self.reader.align_to_byte(stop)?;
+                if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                     return Ok(PrepareOutcome::EndOfBlock);
                 }
             }
         }
 
         if self.options.end_of_line {
-            self.reader.skip_to_eol()?;
+            self.reader.skip_to_eol(stop)?;
             if self.reader.peek(12) == Some(1) {
                 self.reader.consume_no_fill(12);
                 return Ok(PrepareOutcome::EndOfBlock);
             }
-            if self.options.allow_eof && self.reader.at_clean_eof()? {
+            if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                 return Ok(PrepareOutcome::EndOfBlock);
             }
             return Ok(PrepareOutcome::Ready);
@@ -697,17 +776,17 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         // Group 4 with EndOfLine = false: check exact 24-bit EOFB first, then
         // optional single EOL (or fill-padded EOFB).
         if self.reader.peek(7) == Some(0) {
-            if self.reader.peek_u32(24)? == Some(EOFB) {
+            if self.reader.peek_u32(24, stop)? == Some(EOFB) {
                 self.reader.consume_no_fill(24);
                 return Ok(PrepareOutcome::EndOfBlock);
             }
             if self.reader.is_eol_ahead() {
-                self.reader.skip_to_eol()?;
+                self.reader.skip_to_eol(stop)?;
                 if self.reader.peek(12) == Some(1) {
                     self.reader.consume_no_fill(12);
                     return Ok(PrepareOutcome::EndOfBlock);
                 }
-                if self.options.allow_eof && self.reader.at_clean_eof()? {
+                if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                     return Ok(PrepareOutcome::EndOfBlock);
                 }
             }
@@ -716,33 +795,37 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         Ok(PrepareOutcome::Ready)
     }
 
-    fn prepare_g3_row(&mut self, is_2d: bool) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_g3_row(
+        &mut self,
+        is_2d: bool,
+        stop: &impl StopCheck,
+    ) -> Result<PrepareOutcome, Error<E>> {
         let consumed_eol = if self.eol_already_consumed {
             self.eol_already_consumed = false;
             true
         } else {
-            if self.options.allow_eof && self.reader.at_clean_eof()? {
+            if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                 return Ok(PrepareOutcome::EndOfBlock);
             }
 
             if self.lines_decoded > 0 && self.options.rows_are_byte_aligned {
                 if self.options.end_of_line {
                     if !self.reader.is_eol_ahead() {
-                        self.reader.align_to_byte()?;
-                        if self.options.allow_eof && self.reader.at_clean_eof()? {
+                        self.reader.align_to_byte(stop)?;
+                        if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                             return Ok(PrepareOutcome::EndOfBlock);
                         }
                     }
-                } else if !is_direct_g3_rtc(&mut self.reader, is_2d)? {
-                    self.reader.align_to_byte()?;
-                    if self.options.allow_eof && self.reader.at_clean_eof()? {
+                } else if !is_direct_g3_rtc(&mut self.reader, is_2d, stop)? {
+                    self.reader.align_to_byte(stop)?;
+                    if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                         return Ok(PrepareOutcome::EndOfBlock);
                     }
                 }
             }
 
             if self.options.end_of_line || self.reader.is_eol_ahead() {
-                self.reader.skip_to_eol()?;
+                self.reader.skip_to_eol(stop)?;
                 true
             } else {
                 false
@@ -750,7 +833,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         };
 
         if consumed_eol {
-            if self.options.allow_eof && self.reader.at_clean_eof()? {
+            if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
                 return Ok(PrepareOutcome::EndOfBlock);
             }
             let allow_empty_rows = self.can_recover_damaged();
@@ -759,28 +842,34 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 is_2d,
                 self.options.allow_eof,
                 allow_empty_rows,
+                stop,
             );
         }
 
         Ok(PrepareOutcome::Ready)
     }
 
-    fn decode_g3_2d_row(&mut self) -> Result<(), Error<E>> {
+    fn decode_g3_2d_row(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
         let tag = match self.reader.peek(1) {
             Some(t) => t,
             None => return Err(self.reader.missing_bits_error()),
         };
-        self.reader.consume_checked(1)?;
+        self.reader.consume_checked(1, stop)?;
 
         if tag == 1 {
-            decode_1d_line(&mut self.reader, &mut self.current, self.options.columns)
+            decode_1d_line(
+                &mut self.reader,
+                &mut self.current,
+                self.options.columns,
+                stop,
+            )
         } else {
-            self.decode_2d_row()
+            self.decode_2d_row(stop)
         }
     }
 
-    fn decode_2d_row(&mut self) -> Result<(), Error<E>> {
-        let mut cap = ErrorCapturingReader::new(&mut self.reader);
+    fn decode_2d_row(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+        let mut cap = ErrorCapturingReader::new(&mut self.reader, stop);
         let status = decode_2d_line(
             &mut cap,
             &self.reference,
@@ -789,7 +878,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
             true,
         )
         .map_err(|e| cap.map_decode_error(e))?;
-        cap.take_io_error()?;
+        cap.take_captured_error()?;
         match status {
             Line2dStatus::Complete => Ok(()),
             Line2dStatus::Eof => Err(Error::Invalid),
@@ -947,6 +1036,32 @@ pub fn decode(
     Ok(())
 }
 
+/// Decode a CCITT-encoded image from an infallible byte iterator with
+/// cooperative cancellation (`enough` feature).
+///
+/// Behaves identically to [`decode`], checking `stop` before each row and
+/// periodically (every 4,096 input bytes pulled) inside wide scanlines, EOL
+/// fill skips, and damaged-row resync scans. Returns [`Error::Stopped`] if
+/// `stop` triggers before decoding finishes. Pass `enough::Unstoppable` for
+/// zero-cost no-op cancellation.
+#[cfg(feature = "enough")]
+pub fn decode_with_stop(
+    input: impl Iterator<Item = u8>,
+    options: DecodeOptions,
+    stop: impl enough::Stop,
+    mut line_cb: impl FnMut(&[u32]),
+) -> Result<(), Error<Infallible>> {
+    stop.check().map_err(Error::Stopped)?;
+    let reader = input.map(Result::<u8, Infallible>::Ok);
+    let mut decoder = Decoder::new(reader, options)?;
+
+    while let DecodeStatus::Incomplete = decoder.advance_with_stop(&stop)? {
+        line_cb(decoder.transitions());
+    }
+
+    Ok(())
+}
+
 /// Decode a single 1D (run-length) coded line into canonical `u32` transitions.
 ///
 /// Requires the decoded runs to sum to exact `width`, rejects interior
@@ -957,28 +1072,29 @@ fn decode_1d_line<E, R: Iterator<Item = Result<u8, E>>>(
     reader: &mut UnifiedReader<R>,
     current: &mut Vec<u32>,
     width: u32,
+    stop: &impl StopCheck,
 ) -> Result<(), Error<E>> {
     let mut a0: u32 = 0;
     let mut color = Color::White;
     let mut start_of_row = true;
 
     while a0 < width {
-        let mut cap = ErrorCapturingReader::new(reader);
+        let mut cap = ErrorCapturingReader::new(reader, stop);
         let run = match colored_strict(color, &mut cap, true) {
             RunDecode::Run(p) => {
-                cap.take_io_error()?;
+                cap.take_captured_error()?;
                 p
             }
             RunDecode::Unsupported => {
-                cap.take_io_error()?;
+                cap.take_captured_error()?;
                 return Err(Error::Unsupported);
             }
             RunDecode::Eol | RunDecode::Overflow => {
-                cap.take_io_error()?;
+                cap.take_captured_error()?;
                 return Err(Error::Invalid);
             }
             RunDecode::Unavailable => {
-                cap.take_io_error()?;
+                cap.take_captured_error()?;
                 return Err(reader.missing_bits_error());
             }
         };

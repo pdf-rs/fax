@@ -197,6 +197,16 @@ marker (6 consecutive EOLs); **EOD** = end-of-data byte boundary.
 - **Group 3 encoding:** Not implemented (Group 4 encoding only).
 - **Container framing:** TIFF `Orientation`, `PhotometricInterpretation` inversion, multi-strip/tile assembly, and PDF filter chains or `/Decode` arrays are handled by the container caller.
 
+## Cargo Features
+
+- **`enough`** *(optional, zero dependencies)*: Enables low-overhead cooperative
+  cancellation via `fax::unified::decode_with_stop`,
+  `Decoder::advance_with_stop`, and `Error::Stopped(enough::StopReason)` (checks
+  between rows and every 4,096 input bytes inside wide scanlines or damaged-row
+  resync scans; latest `enough 0.4.5` requires Rust 1.85+, while default builds
+  keep MSRV 1.71).
+- **`debug`** *(optional)*: Enables verbose debug logging.
+
 ## Community
 
 You can ask questions on [Zulip](https://type.zulipchat.com/#narrow/stream/209232-pdf/topic/fax.20.2F.20master).
