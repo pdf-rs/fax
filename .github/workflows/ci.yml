@@ -34,6 +34,12 @@ jobs:
       - name: Test (debug feature)
         run: cargo test --features debug
 
+      - name: Check no_std
+        run: cargo check --no-default-features
+
+      - name: Test no_std (lib)
+        run: cargo test --lib --no-default-features
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -57,3 +63,6 @@ jobs:
 
       - name: Check MSRV
         run: cargo check
+
+      - name: Check MSRV (no_std)
+        run: cargo check --no-default-features

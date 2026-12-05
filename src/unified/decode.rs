@@ -122,7 +122,7 @@ where
             }
             if len == 0 {
                 let err = match entry {
-                    EOL if valid < 9 => reader.missing_bits_error(),
+                    EOL if valid < 12 => reader.missing_bits_error(),
                     EOL => Error::Invalid,
                     EXTENSION if valid < 12 => reader.missing_bits_error(),
                     EXTENSION if ALLOW_1D_EXT => Error::Unsupported,
