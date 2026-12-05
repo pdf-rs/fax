@@ -1,7 +1,7 @@
 //! EOFB and Group 3 RTC marker detection helpers.
 
 use super::reader::UnifiedReader;
-use super::Error;
+use super::{Error, StopCheck};
 
 pub(super) const EOFB: u32 = 0x001001; // Two 12-bit EOL markers.
 pub(super) const RTC2D_PAIR_1: u32 = 0x0000_6003; // Two 13-bit (EOL + tag=1) markers.
@@ -19,6 +19,7 @@ pub(super) enum PrepareOutcome {
 pub(super) fn is_direct_g3_rtc<E, R: Iterator<Item = Result<u8, E>>>(
     reader: &mut UnifiedReader<R>,
     is_2d: bool,
+    stop: &StopCheck,
 ) -> Result<bool, Error<E>> {
     if reader.bits_to_byte_boundary() == 0 {
         return Ok(false);
@@ -26,11 +27,11 @@ pub(super) fn is_direct_g3_rtc<E, R: Iterator<Item = Result<u8, E>>>(
     if is_2d {
         Ok(matches!(reader.peek(13), Some(0x0003) | Some(0x0002))
             && matches!(
-                reader.peek_u32(26)?,
+                reader.peek_u32(26, stop)?,
                 Some(RTC2D_PAIR_1) | Some(RTC2D_PAIR_0)
             ))
     } else {
-        Ok(reader.peek(12) == Some(1) && reader.peek_u32(24)? == Some(EOFB))
+        Ok(reader.peek(12) == Some(1) && reader.peek_u32(24, stop)? == Some(EOFB))
     }
 }
 
@@ -48,6 +49,7 @@ pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
     is_2d: bool,
     allow_eof: bool,
     can_recover: bool,
+    stop: &StopCheck,
 ) -> Result<PrepareOutcome, Error<E>> {
     if is_2d {
         // Neither a 1D row (tag=1, max 7 leading zeros) nor a 2D row (tag=0,
@@ -59,13 +61,13 @@ pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
         else {
             return Ok(PrepareOutcome::Ready);
         };
-        reader.consume_checked(1)?;
+        reader.consume_checked(1, stop)?;
 
         for pair in 1..=5 {
             if pair == 5 {
-                reader.skip_to_eol_no_fill()?;
+                reader.skip_to_eol_no_fill(stop)?;
                 if reader.valid_bits() == 0 {
-                    reader.fill_to(1)?;
+                    reader.fill_to(1, stop)?;
                 }
                 return match reader.peek(1) {
                     Some(t) if t == first_tag => {
@@ -73,17 +75,19 @@ pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
                         Ok(PrepareOutcome::EndOfBlock)
                     }
                     Some(_) => Err(Error::Invalid),
-                    None if allow_eof && reader.at_clean_eof()? => Ok(PrepareOutcome::EndOfBlock),
+                    None if allow_eof && reader.at_clean_eof(stop)? => {
+                        Ok(PrepareOutcome::EndOfBlock)
+                    }
                     None => Err(reader.missing_bits_error()),
                 };
             }
             if pair == 4 {
-                reader.skip_to_eol_no_fill()?;
-                reader.fill_to(10)?;
+                reader.skip_to_eol_no_fill(stop)?;
+                reader.fill_to(10, stop)?;
             } else {
-                reader.skip_to_eol()?;
+                reader.skip_to_eol(stop)?;
             }
-            if allow_eof && reader.at_clean_eof()? {
+            if allow_eof && reader.at_clean_eof(stop)? {
                 return Ok(PrepareOutcome::EndOfBlock);
             }
             let next_is_same_rtc = reader
@@ -93,7 +97,7 @@ pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
                 if pair == 4 {
                     reader.consume_no_fill(1);
                 } else {
-                    reader.consume_checked(1)?;
+                    reader.consume_checked(1, stop)?;
                 }
             } else if allow_eof
                 && reader.peek(1) == Some(first_tag)
@@ -116,16 +120,16 @@ pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
 
     for extra in 1..=5 {
         if extra == 5 {
-            reader.skip_to_eol_no_fill()?;
+            reader.skip_to_eol_no_fill(stop)?;
             return Ok(PrepareOutcome::EndOfBlock);
         }
         if extra == 4 {
-            reader.skip_to_eol_no_fill()?;
-            reader.fill_to(9)?;
+            reader.skip_to_eol_no_fill(stop)?;
+            reader.fill_to(9, stop)?;
         } else {
-            reader.skip_to_eol()?;
+            reader.skip_to_eol(stop)?;
         }
-        if allow_eof && reader.at_clean_eof()? {
+        if allow_eof && reader.at_clean_eof(stop)? {
             return Ok(PrepareOutcome::EndOfBlock);
         }
         if !reader.is_eol_ahead() {
