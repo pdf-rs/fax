@@ -8,7 +8,6 @@ use common::{
     bits_to_bytes_msb, pack_bits, push_bits, FailingIter, TestIoErr, BAD_CODE, BAD_OVERLONG,
     BAD_SHORT, EOL, MH1, MH2, MMR1, MR2,
 };
-use fax::decoder::DecodeStatus;
 use fax::maps::EOL as EOL_BITS;
 use fax::unified::{decode, DecodeOptions, Decoder, Error, Limits};
 use fax::Bits;
@@ -51,9 +50,9 @@ fn pdf_damaged_rows_before_error_comprehensive() {
             ]),
         ),
     ] {
-        let mut strict_opts = DecodeOptions::pdf(0, 4);
-        strict_opts.end_of_line = true;
-        strict_opts.rows_are_byte_aligned = align;
+        let strict_opts = DecodeOptions::pdf(0, 4)
+            .with_end_of_line(true)
+            .with_byte_aligned(align);
         assert!(
             matches!(
                 decode(data.iter().copied(), strict_opts, |_| {}),
@@ -63,14 +62,14 @@ fn pdf_damaged_rows_before_error_comprehensive() {
             label
         );
 
-        let mut opts = DecodeOptions::pdf(0, 4);
-        opts.end_of_line = true;
-        opts.rows_are_byte_aligned = align;
-        opts.damaged_rows_before_error = 1;
+        let opts = DecodeOptions::pdf(0, 4)
+            .with_end_of_line(true)
+            .with_byte_aligned(align)
+            .with_damaged_rows_before_error(1);
         let mut dec = Decoder::new(data.iter().copied().map(Ok::<_, Infallible>), opts).unwrap();
         let mut rows = Vec::new();
-        while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-            rows.push(dec.transitions().to_vec());
+        while let Some(row) = dec.next_row().unwrap() {
+            rows.push(row.transitions().to_vec());
         }
         assert_eq!(rows, vec![vec![2u32], vec![2u32], vec![3u32]], "{}", label);
         assert_eq!(dec.damaged_rows(), 1, "{}", label);
@@ -78,9 +77,9 @@ fn pdf_damaged_rows_before_error_comprehensive() {
 
     // Row 0 damaged -> substitutes all-white ([]).
     let bad_row0 = pack_bits(&[EOL, BAD_OVERLONG, EOL, MH1, &rtc1d]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 1;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut rows = Vec::new();
     decode(bad_row0.into_iter(), opts, |t| rows.push(t.to_vec())).unwrap();
     assert_eq!(rows, vec![vec![], vec![2u32]]);
@@ -98,17 +97,17 @@ fn pdf_damaged_rows_before_error_comprehensive() {
         MH2,
         &rtc1d,
     ]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 2;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(2);
     let mut rows = Vec::new();
     decode(two_consec.iter().copied(), opts, |t| rows.push(t.to_vec())).unwrap();
     assert_eq!(rows, vec![vec![2u32], vec![2u32], vec![], vec![3u32]]);
 
     // Exceeding damaged_rows_before_error (consecutive and non-consecutive).
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 1;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     assert!(matches!(
         decode(two_consec.into_iter(), opts.clone(), |_| {}),
         Err(Error::Invalid)
@@ -131,9 +130,9 @@ fn pdf_damaged_rows_before_error_comprehensive() {
 
     // Damaged final row followed immediately by RTC.
     let bad_last = pack_bits(&[EOL, MH1, EOL, BAD_SHORT, &rtc1d]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 1;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut rows = Vec::new();
     decode(bad_last.into_iter(), opts, |t| rows.push(t.to_vec())).unwrap();
     assert_eq!(rows, vec![vec![2u32], vec![2u32]]);
@@ -141,9 +140,9 @@ fn pdf_damaged_rows_before_error_comprehensive() {
     // Group 3 2D (K > 0): damaged 2D row followed by 1D recovery, followed by
     // 2D row referencing substituted previous row, and premature EOL in H mode.
     let g3_2d_recover_1d = pack_bits(&[EOL, "1", MH1, EOL, "0", "0001", EOL, "1", MH2, &rtc2d]);
-    let mut opts = DecodeOptions::pdf(4, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 1;
+    let opts = DecodeOptions::pdf(4, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut rows = Vec::new();
     decode(g3_2d_recover_1d.into_iter(), opts.clone(), |t| {
         rows.push(t.to_vec())
@@ -170,20 +169,19 @@ fn pdf_damaged_rows_before_error_comprehensive() {
 
     // Ignored when EndOfLine=false or K < 0 (Group 4).
     let g3_no_eol_bad = pack_bits(&[MH1, BAD_OVERLONG, MH2]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = false;
-    opts.end_of_block = false;
-    opts.rows = Some(3);
-    opts.damaged_rows_before_error = 5;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(false)
+        .with_height(3)
+        .with_damaged_rows_before_error(5);
     assert!(matches!(
         decode(g3_no_eol_bad.into_iter(), opts, |_| {}),
         Err(Error::Invalid)
     ));
 
     let g4_bad = pack_bits(&[EOL, MMR1, EOL, "0001", EOL, MR2, EOL, EOL]);
-    let mut opts = DecodeOptions::pdf(-1, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 5;
+    let opts = DecodeOptions::pdf(-1, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(5);
     assert!(matches!(
         decode(g4_bad.into_iter(), opts, |_| {}),
         Err(Error::Invalid)
@@ -193,10 +191,10 @@ fn pdf_damaged_rows_before_error_comprehensive() {
     let mut endless_bad = pack_bits(&[EOL, BAD_OVERLONG]);
     endless_bad.extend_from_slice(&[0u8; 64]);
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 2;
-    opts.limits = Some(Limits::new(None, Some(4)));
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(2)
+        .with_limits(Some(Limits::new(None, Some(4))));
     let mut dec = Decoder::new(
         FailingIter {
             data: &endless_bad,
@@ -207,13 +205,13 @@ fn pdf_damaged_rows_before_error_comprehensive() {
         opts,
     )
     .unwrap();
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(pulled.get(), 4);
 
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 2;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(2);
     let mut dec = Decoder::new(
         FailingIter {
             data: &endless_bad,
@@ -224,21 +222,21 @@ fn pdf_damaged_rows_before_error_comprehensive() {
         opts,
     )
     .unwrap();
-    assert!(matches!(dec.advance(), Err(Error::Reader(TestIoErr(77)))));
+    assert!(matches!(dec.next_row(), Err(Error::Reader(TestIoErr(77)))));
 
     let g3_2d_ext = pack_bits(&[EOL, "0", "0000001", "000", EOL, "1", MH1, &rtc2d]);
-    let mut opts = DecodeOptions::pdf(4, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 5;
+    let opts = DecodeOptions::pdf(4, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(5);
     assert!(matches!(
         decode(g3_2d_ext.into_iter(), opts, |_| {}),
         Err(Error::Unsupported)
     ));
 
     let g3_1d_uncomp = pack_bits(&[EOL, "000000001111", EOL, MH1, &rtc1d]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 5;
+    let opts = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(5);
     assert!(matches!(
         decode(g3_1d_uncomp.into_iter(), opts, |_| {}),
         Err(Error::Unsupported)
@@ -255,13 +253,13 @@ fn damaged_row_resync_never_drops_subsequent_row() {
     // terminating EOL; resync MUST preserve those trailing zeros and stop at
     // that EOL rather than swallowing row 2.
     let witness = pack_bits(&[EOL, w4_b4, EOL, "1000", EOL, w8, &rtc1d]);
-    let mut opts = DecodeOptions::pdf(0, 8);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 1;
+    let opts = DecodeOptions::pdf(0, 8)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut dec = Decoder::new(witness.iter().copied().map(Ok::<_, Infallible>), opts).unwrap();
     let mut rows = Vec::new();
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        rows.push(dec.transitions().to_vec());
+    while let Some(row) = dec.next_row().unwrap() {
+        rows.push(row.transitions().to_vec());
     }
     assert_eq!(rows, vec![vec![4u32], vec![4u32], vec![]]);
     assert_eq!(dec.damaged_rows(), 1);
@@ -297,9 +295,9 @@ fn damaged_row_resync_never_drops_subsequent_row() {
                 push_bits(&mut bits, EOL_BITS);
             }
             let data = bits_to_bytes_msb(&bits);
-            let mut opts = DecodeOptions::pdf(0, 8);
-            opts.end_of_line = true;
-            opts.damaged_rows_before_error = 1;
+            let opts = DecodeOptions::pdf(0, 8)
+                .with_end_of_line(true)
+                .with_damaged_rows_before_error(1);
             let mut out = Vec::new();
             if decode(data.into_iter(), opts, |t| out.push(t.to_vec())).is_ok() {
                 assert_eq!(
@@ -333,9 +331,9 @@ fn damaged_row_resync_never_drops_subsequent_row() {
         flipped[flip] = if flipped[flip] == b'0' { b'1' } else { b'0' };
         let flipped_str = std::str::from_utf8(&flipped).unwrap();
         let data = pack_bits(&[EOL, row24, EOL, flipped_str, EOL, w24, &rtc1d]);
-        let mut opts = DecodeOptions::pdf(0, 24);
-        opts.end_of_line = true;
-        opts.damaged_rows_before_error = 1;
+        let opts = DecodeOptions::pdf(0, 24)
+            .with_end_of_line(true)
+            .with_damaged_rows_before_error(1);
         let mut out = Vec::new();
         let res = decode(data.into_iter(), opts, |t| out.push(t.to_vec()));
         assert!(res.is_ok(), "single-bit flip {} failed: {:?}", flip, res);
@@ -353,64 +351,62 @@ fn damaged_row_overrun_junk_and_empty_rows_recover_cleanly() {
 
     // Overrun junk bit after a row finishes at `columns`.
     let overrun = pack_bits(&[EOL, w8, "1", EOL, w8, &rtc1d]);
-    let mut strict = DecodeOptions::pdf(0, 8);
-    strict.end_of_line = true;
+    let strict = DecodeOptions::pdf(0, 8).with_end_of_line(true);
     assert!(matches!(
         decode(overrun.iter().copied(), strict, |_| {}),
         Err(Error::Invalid)
     ));
 
-    let mut recover = DecodeOptions::pdf(0, 8);
-    recover.end_of_line = true;
-    recover.damaged_rows_before_error = 1;
+    let recover = DecodeOptions::pdf(0, 8)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut dec = Decoder::new(overrun.iter().copied().map(Ok::<_, Infallible>), recover).unwrap();
     let mut out = Vec::new();
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        out.push(dec.transitions().to_vec());
+    while let Some(row) = dec.next_row().unwrap() {
+        out.push(row.transitions().to_vec());
     }
     assert_eq!(out, vec![Vec::<u32>::new(), Vec::<u32>::new()]);
     assert_eq!(dec.damaged_rows(), 1);
 
     // Consecutive empty rows (1..=4 extra EOLs before row data) in Group 3 1D.
     let one_empty_1d = pack_bits(&[EOL, MH1, EOL, EOL, MH2, &rtc1d]);
-    let mut strict_1d = DecodeOptions::pdf(0, 4);
-    strict_1d.end_of_line = true;
+    let strict_1d = DecodeOptions::pdf(0, 4).with_end_of_line(true);
     assert!(matches!(
         decode(one_empty_1d.iter().copied(), strict_1d, |_| {}),
         Err(Error::Invalid)
     ));
 
-    let mut rec_1d = DecodeOptions::pdf(0, 4);
-    rec_1d.end_of_line = true;
-    rec_1d.damaged_rows_before_error = 1;
+    let rec_1d = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(1);
     let mut dec = Decoder::new(
         one_empty_1d.iter().copied().map(Ok::<_, Infallible>),
         rec_1d,
     )
     .unwrap();
     let mut out = Vec::new();
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        out.push(dec.transitions().to_vec());
+    while let Some(row) = dec.next_row().unwrap() {
+        out.push(row.transitions().to_vec());
     }
     assert_eq!(out, vec![vec![2u32], vec![2u32], vec![3u32]]);
     assert_eq!(dec.damaged_rows(), 1);
 
     let two_empty_1d = pack_bits(&[EOL, MH1, EOL, EOL, EOL, MH2, &rtc1d]);
-    let mut rec_2 = DecodeOptions::pdf(0, 4);
-    rec_2.end_of_line = true;
-    rec_2.damaged_rows_before_error = 2;
+    let rec_2 = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(2);
     let mut out = Vec::new();
     decode(two_empty_1d.into_iter(), rec_2, |t| out.push(t.to_vec())).unwrap();
     assert_eq!(out, vec![vec![2u32], vec![2u32], vec![], vec![3u32]]);
 
     let four_empty_1d = pack_bits(&[EOL, MH1, EOL, EOL, EOL, EOL, EOL, MH2, &rtc1d]);
-    let mut rec_4 = DecodeOptions::pdf(0, 4);
-    rec_4.end_of_line = true;
-    rec_4.damaged_rows_before_error = 4;
+    let rec_4 = DecodeOptions::pdf(0, 4)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(4);
     let mut dec = Decoder::new(four_empty_1d.into_iter().map(Ok::<_, Infallible>), rec_4).unwrap();
     let mut out = Vec::new();
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        out.push(dec.transitions().to_vec());
+    while let Some(row) = dec.next_row().unwrap() {
+        out.push(row.transitions().to_vec());
     }
     assert_eq!(
         out,
@@ -421,13 +417,13 @@ fn damaged_row_overrun_junk_and_empty_rows_recover_cleanly() {
     // Empty row in Group 3 2D with both tag=1 and tag=0 on the empty EOL.
     for empty_tag in ["1", "0"] {
         let empty_2d = pack_bits(&[EOL, "1", MH1, EOL, empty_tag, EOL, "0", MR2, &rtc2d]);
-        let mut rec_2d = DecodeOptions::pdf(4, 4);
-        rec_2d.end_of_line = true;
-        rec_2d.damaged_rows_before_error = 1;
+        let rec_2d = DecodeOptions::pdf(4, 4)
+            .with_end_of_line(true)
+            .with_damaged_rows_before_error(1);
         let mut dec = Decoder::new(empty_2d.into_iter().map(Ok::<_, Infallible>), rec_2d).unwrap();
         let mut out = Vec::new();
-        while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-            out.push(dec.transitions().to_vec());
+        while let Some(row) = dec.next_row().unwrap() {
+            out.push(row.transitions().to_vec());
         }
         assert_eq!(
             out,

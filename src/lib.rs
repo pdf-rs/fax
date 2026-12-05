@@ -5,9 +5,21 @@
 //! 2, 3, and 4), and raw ITU-T T.4 / T.6 fax streams with zero required runtime
 //! dependencies and `#![deny(unsafe_code)]`.
 //!
+//! # Start here
+//!
+//! For decoding, use [`unified`]:
+//! - [`unified::Decoder::from_slice`] / [`unified::decode_slice`] for an
+//!   in-memory `&[u8]` buffer (fastest, 64-bit bulk refills).
+//! - [`unified::Decoder::new`] / [`unified::decode`] for streaming byte
+//!   iterators (such as `std::io::Read::bytes()`).
+//!
+//! For Group 4 encoding, use [`encoder::Encoder`] with [`VecWriter`] (or any
+//! [`BitWriter`]). Legacy decoders live in [`decoder`]; low-level bit I/O and
+//! raw Huffman tables live at the crate root and in [`maps`].
+//!
 //! # Row representation
 //!
-//! [`unified`] decoders yield each scanline as a slice of **color-change
+//! [`unified`] decoders yield each scanline as canonical **color-change
 //! positions** (`&[u32]`), strictly increasing and `< width`, implicitly
 //! starting in white:
 //! - `&[]` is an all-white row.
@@ -15,35 +27,19 @@
 //! - `&[2, 5]` on an 8-pixel row means pixels `0..2` are white, `2..5` are
 //!   black, and `5..8` are white.
 //!
-//! Convert transitions to 1-bit MSB-first packed bytes with
-//! [`unified::pack_row`] (or [`unified::Decoder::pack_row`]), or iterate
-//! per-pixel [`Color`] values with [`decoder::pels`].
-//!
-//! # Modules
-//! - [`unified`]: Recommended streaming ([`unified::Decoder`], accepts fallible
-//!   byte iterators such as `std::io::Read::bytes()`) and callback
-//!   ([`unified::decode`], for infallible `u8` iterators) decoder supporting
-//!   Group 3 1D, Group 3 2D, and Group 4 with full PDF and TIFF framing
-//!   options, resource [`unified::Limits`], and 1-bit row packing
-//!   ([`unified::pack_row`]).
-//! - [`encoder`]: Group 4 (ITU-T T.6 / MMR) encoder ([`encoder::Encoder`]).
-//! - [`decoder`]: Shared [`decoder::DecodeStatus`] and [`decoder::pels`]
-//!   helpers (used with [`unified`]), plus the legacy Group 3 and Group 4
-//!   decoders preserved for backwards compatibility.
-//! - [`tiff`]: Minimal single-strip TIFF header writer helper.
-//! - [`maps`]: Low-level ITU-T T.4 / T.6 Huffman coding tables.
+//! Pack rows to 1-bit MSB-first bytes with [`unified::Row::pack`] (or
+//! [`unified::pack_row`]), or iterate per-pixel [`Color`] values with
+//! [`unified::Row::pels`] (or [`unified::pels`]).
 //!
 //! # Example
 //!
 //! Encode two 8-pixel scanlines with Group 4 and decode them back through
-//! [`unified::Decoder`]:
+//! [`unified::Decoder::from_slice`]:
 //!
 //! ```
-//! use std::convert::Infallible;
-//! use fax::decoder::{pels, DecodeStatus};
 //! use fax::encoder::Encoder;
-//! use fax::unified::{DecodeOptions, Decoder};
-//! use fax::{Color, VecWriter};
+//! use fax::unified::{Color, DecodeOptions, Decoder};
+//! use fax::VecWriter;
 //!
 //! let rows = [
 //!     vec![Color::White, Color::White, Color::Black, Color::Black,
@@ -55,17 +51,16 @@
 //! for row in &rows {
 //!     enc.encode_line(row.iter().copied(), 8).unwrap();
 //! }
+//! // First `finish()` writes the Group 4 EOFB marker; second returns the `Vec<u8>`.
 //! let encoded = enc.finish().unwrap().finish();
 //!
-//! // Decode as PDF Group 4 (`k = -1`). Wrap slices with Ok::<_, Infallible>.
-//! let opts = DecodeOptions::pdf(-1, 8);
-//! let mut dec = Decoder::new(encoded.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
+//! // Decode as PDF Group 4 (`k = -1`).
+//! let mut dec = Decoder::from_slice(&encoded, DecodeOptions::pdf(-1, 8)).unwrap();
 //! let mut decoded = Vec::new();
 //! let mut packed = [0u8; 1];
-//! // DecodeStatus::Incomplete means one decoded row is ready to inspect.
-//! while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-//!     decoded.push(pels(dec.transitions(), 8).collect::<Vec<_>>());
-//!     dec.pack_row(&mut packed);
+//! while let Some(row) = dec.next_row().unwrap() {
+//!     decoded.push(row.pels().collect::<Vec<_>>());
+//!     row.pack(&mut packed);
 //! }
 //! assert_eq!(decoded, rows);
 //! assert_eq!(packed, [0x00]); // all-black row under PDF BlackIs1=false (0 = black)
@@ -94,26 +89,29 @@ macro_rules! debug {
     };
 }
 
+/// Low-level ITU-T T.4 / T.6 Huffman code tables.
 pub mod maps;
 
-/// Group 3 and Group 4 decoders, row status, and pixel iteration helpers.
+/// Legacy Group 3 and Group 4 decoders plus pixel iteration helpers.
+///
+/// Prefer [`unified`] for new code.
 pub mod decoder;
 
 pub mod unified;
 
-/// Encoder module
+/// Group 4 (ITU-T T.6 / MMR) encoder.
 pub mod encoder;
 
-/// TIFF helper functions
+/// Minimal single-strip TIFF header writer helper.
 pub mod tiff;
 
-/// Trait used to read data bitwise.
+/// Low-level trait used to read data bitwise.
 ///
-/// For lazy people `ByteReader` is provided which implements this trait.
+/// See [`ByteReader`] for the built-in implementation over byte iterators.
 pub trait BitReader {
     type Error;
 
-    /// look at the next (up to 16) bits of data
+    /// Look at the next (up to 16) bits of data.
     ///
     /// Data is returned in the lower bits of the `u16`.
     fn peek(&self, bits: u8) -> Option<u16>;
@@ -121,10 +119,11 @@ pub trait BitReader {
     /// Consume the given amount of bits from the input.
     fn consume(&mut self, bits: u8) -> Result<(), Self::Error>;
 
-    /// Assert that the next bits matches the given pattern.
+    /// Check whether the next bits match the given pattern **without advancing**
+    /// the reader.
     ///
-    /// If it does not match, the found pattern is returned if enough bits are available.
-    /// Otherwise None is returned.
+    /// Returns `Err(None)` if fewer than `bits.len` bits are available, or
+    /// `Err(Some(found))` if the available bits differ from `bits`.
     fn expect(&mut self, bits: Bits) -> Result<(), Option<Bits>> {
         match self.peek(bits.len) {
             None => Err(None),
@@ -172,7 +171,7 @@ impl VecWriter {
             len: 0,
         }
     }
-    // with capacity of `n` bits.
+    /// Create a writer pre-allocated for at least `n` **bits** (not bytes).
     pub fn with_capacity(n: usize) -> Self {
         VecWriter {
             data: Vec::with_capacity((n + 7) / 8),
@@ -203,7 +202,8 @@ pub struct ByteReader<R> {
     valid: u8,
 }
 impl<E, R: Iterator<Item = Result<u8, E>>> ByteReader<R> {
-    /// Construct a new `ByteReader` from an iterator of `u8`
+    /// Construct a new `ByteReader` from a fallible byte iterator and prefill
+    /// the internal 16-bit lookahead buffer.
     pub fn new(read: R) -> Result<Self, E> {
         let mut bits = ByteReader {
             read,
@@ -226,9 +226,11 @@ impl<E, R: Iterator<Item = Result<u8, E>>> ByteReader<R> {
         }
         Ok(())
     }
-    /// Print the remaining data
+    /// Print the remaining data (drains the underlying iterator and stops on
+    /// the first error without returning it).
     ///
-    /// Note: For debug purposes only, not part of the API.
+    /// Note: For debug purposes only, not part of the public API.
+    #[doc(hidden)]
     #[cfg(feature = "std")]
     pub fn print_remaining(&mut self) {
         std::println!(
@@ -242,6 +244,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> ByteReader<R> {
         }
         std::println!();
     }
+    #[doc(hidden)]
     #[cfg(feature = "std")]
     pub fn print_peek(&self) {
         std::println!(

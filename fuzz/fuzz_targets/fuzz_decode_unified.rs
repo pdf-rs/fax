@@ -1,8 +1,10 @@
 #![no_main]
-use fax::decoder::{decode_g4, DecodeStatus, Group4Decoder};
+use fax::decoder::decode_g4;
 use fax::encoder::Encoder;
 use fax::maps::EOL;
-use fax::unified::{decode, DecodeOptions, Decoder, EncodingMode, Limits};
+use fax::unified::{
+    decode, decode_slice, DecodeOptions, Decoder, EncodingMode, Limits, Termination,
+};
 use fax::{BitWriter, Bits, Color, VecWriter};
 use libfuzzer_sys::fuzz_target;
 use std::convert::Infallible;
@@ -55,8 +57,8 @@ fuzz_target!(|data: &[u8]| {
         }
         let encoded = enc.finish().unwrap().finish();
 
-        let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(height as u32));
-        opts.black_is_1 = (pdf_flags & 0x01) != 0;
+        let opts = DecodeOptions::new(EncodingMode::Group4, width)
+            .with_black_is_1((pdf_flags & 0x01) != 0);
         let mut unified_rows = Vec::new();
         decode(encoded.iter().copied(), opts, |t| {
             let pels: Vec<Color> = fax::decoder::pels(t, width).collect();
@@ -102,16 +104,23 @@ fuzz_target!(|data: &[u8]| {
         None
     };
 
+    let termination = if end_of_block {
+        Termination::Marker
+    } else if let Some(h) = rows {
+        Termination::Height(h)
+    } else {
+        Termination::Eof
+    };
     let payload = &data[8..];
-    let mut opts = DecodeOptions::new(encoding, width, rows);
-    opts.rows_are_byte_aligned = rows_are_byte_aligned;
-    opts.end_of_line = end_of_line;
-    opts.end_of_block = end_of_block;
-    opts.allow_eof = allow_eof;
-    opts.black_is_1 = black_is_1;
-    opts.damaged_rows_before_error = damaged_rows_before_error;
-    opts.msb_first = msb_first;
-    opts.limits = Some(Limits::new(Some(512 * 512), max_bytes));
+    let opts = DecodeOptions::new(encoding, width)
+        .with_termination(termination)
+        .with_byte_aligned(rows_are_byte_aligned)
+        .with_end_of_line(end_of_line)
+        .with_allow_eof(allow_eof)
+        .with_black_is_1(black_is_1)
+        .with_damaged_rows_before_error(damaged_rows_before_error)
+        .with_msb_first(msb_first)
+        .with_limits(Some(Limits::new(Some(512 * 512), max_bytes)));
 
     let row_bytes = u64::from(width).div_ceil(8) as usize;
     let mut packed_buf = vec![0u8; row_bytes];
@@ -123,20 +132,21 @@ fuzz_target!(|data: &[u8]| {
         Ok(mut dec) => {
             let mut ok = true;
             loop {
-                match dec.advance() {
-                    Ok(DecodeStatus::Incomplete) => {
-                        let row = dec.transitions();
+                match dec.next_row() {
+                    Ok(Some(row)) => {
+                        let t = row.transitions();
                         assert!(
-                            row.iter().all(|&t| t < width) && row.windows(2).all(|w| w[0] < w[1]),
+                            t.iter().all(|&p| p < width) && t.windows(2).all(|w| w[0] < w[1]),
                             "non-canonical transitions {:?} at width {}",
-                            row,
+                            t,
                             width
                         );
-                        dec.pack_row(&mut packed_buf);
-                        assert!(dec.bytes_used() <= dec.bytes_consumed());
-                        via_iter.push(row.to_vec());
+                        row.pack(&mut packed_buf);
+                        let saved = t.to_vec();
+                        assert!(dec.bytes_used() <= dec.bytes_loaded());
+                        via_iter.push(saved);
                     }
-                    Ok(DecodeStatus::End) => break,
+                    Ok(None) => break,
                     Err(_) => {
                         ok = false;
                         break;
@@ -145,7 +155,7 @@ fuzz_target!(|data: &[u8]| {
             }
             if ok {
                 assert!(dec.damaged_rows() <= damaged_rows_before_error);
-                assert!(dec.bytes_used() <= dec.bytes_consumed());
+                assert!(dec.bytes_used() <= dec.bytes_loaded());
             }
             if let Some(limit) = max_bytes {
                 // `Limits::max_input_bytes` allows exactly one byte past the
@@ -153,9 +163,9 @@ fuzz_target!(|data: &[u8]| {
                 // tell a clean EOF from truncated input (see the note on
                 // `Limits::max_input_bytes`); `bytes_used` hides that byte.
                 assert!(
-                    dec.bytes_consumed() <= limit + usize::from(allow_eof),
-                    "bytes_consumed {} exceeded limit {} plus the one probe byte",
-                    dec.bytes_consumed(),
+                    dec.bytes_loaded() <= limit + usize::from(opts.allow_eof()),
+                    "bytes_loaded {} exceeded limit {} plus the one probe byte",
+                    dec.bytes_loaded(),
                     limit
                 );
                 assert!(
@@ -165,10 +175,8 @@ fuzz_target!(|data: &[u8]| {
                     limit
                 );
             }
-            if !end_of_block {
-                if let Some(h) = rows {
-                    assert!(dec.lines_decoded() <= h);
-                }
+            if let Termination::Height(h) = termination {
+                assert!(dec.lines_decoded() <= h);
             }
             ok
         }
@@ -176,7 +184,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mut via_cb = Vec::new();
-    let cb_ok = decode(payload.iter().copied(), opts, |row| {
+    let cb_ok = decode(payload.iter().copied(), opts.clone(), |row| {
         via_cb.push(row.to_vec());
     })
     .is_ok();
@@ -186,28 +194,38 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(via_cb, via_iter);
     }
 
-    // 2. Unified vs legacy Group4Decoder parity on valid raw G4 streams
-    //    (using Group4Decoder directly so legacy decode_g4's callback-only
-    //    trailing white-row padding does not mask early-EOL differences).
-    if iter_ok
-        && encoding == EncodingMode::Group4
-        && !rows_are_byte_aligned
-        && !end_of_line
-        && msb_first
-        && !allow_eof
-    {
-        let mut g4 =
-            Group4Decoder::new(payload.iter().copied().map(Ok::<u8, Infallible>), width).unwrap();
-        let mut legacy = Vec::new();
-        let max_rows = via_iter.len();
-        while legacy.len() < max_rows {
-            match g4.advance() {
-                Ok(DecodeStatus::Incomplete) => legacy.push(g4.transition().to_vec()),
-                Ok(DecodeStatus::End) | Err(_) => break,
+    // 2. Verify Decoder::from_slice and decode_slice match Decoder::new bit-for-bit.
+    let mut via_slice = Vec::new();
+    let slice_ok = match Decoder::from_slice(payload, opts.clone()) {
+        Ok(mut sdec) => {
+            let mut ok = true;
+            loop {
+                match sdec.next_row() {
+                    Ok(Some(row)) => via_slice.push(row.transitions().to_vec()),
+                    Ok(None) => break,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
+            ok
         }
-        let common = via_iter.len().min(legacy.len());
-        assert_eq!(&via_iter[..common], &legacy[..common]);
+        Err(_) => false,
+    };
+    assert_eq!(iter_ok, slice_ok);
+    if iter_ok {
+        assert_eq!(via_slice, via_iter);
+    }
+
+    let mut via_decode_slice = Vec::new();
+    let dslice_ok = decode_slice(payload, opts, |row| {
+        via_decode_slice.push(row.to_vec());
+    })
+    .is_ok();
+    assert_eq!(iter_ok, dslice_ok);
+    if iter_ok {
+        assert_eq!(via_decode_slice, via_iter);
     }
 
     // 3. Damaged-row concealment non-dropping invariant: arbitrary 1..=24-bit
@@ -250,9 +268,9 @@ fuzz_target!(|data: &[u8]| {
                 }
                 w.pad();
                 let stream = w.finish();
-                let mut rec_opts = DecodeOptions::pdf(0, 8);
-                rec_opts.end_of_line = true;
-                rec_opts.damaged_rows_before_error = 1;
+                let rec_opts = DecodeOptions::pdf(0, 8)
+                    .with_end_of_line(true)
+                    .with_damaged_rows_before_error(1);
                 let mut out = Vec::new();
                 if decode(stream.into_iter(), rec_opts, |t| out.push(t.to_vec())).is_ok() {
                     assert_eq!(out.len(), 3, "damaged-row recovery dropped a row");

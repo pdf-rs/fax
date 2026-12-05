@@ -3,7 +3,7 @@
 //! Follows the [`enough` zero-dep cancellation pattern](https://github.com/imazen/enough/blob/main/ZERO-DEP.md)
 //! so `fax` supports cooperative cancellation without adding any external
 //! dependency. [`StopCheck`] is an owned, `'static`, clone-cheap handle stored
-//! directly in [`crate::unified::DecodeOptions::stop`] (defaulting to
+//! directly in [`crate::unified::DecodeOptions::with_stop`] (defaulting to
 //! [`StopCheck::none()`], which is zero-cost and non-allocating).
 //!
 //! Callers using `enough`, a raw `Arc<AtomicBool>`, `tokio_util::CancellationToken`,
@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// and bridgeable from any cancellation source (`enough`, `Arc<AtomicBool>`,
 /// `tokio_util::CancellationToken`, etc.) via a closure.
 ///
-/// Pass on [`crate::unified::DecodeOptions::stop`]. Defaults to
+/// Pass via [`crate::unified::DecodeOptions::with_stop`]. Defaults to
 /// [`StopCheck::none()`] (zero allocations, zero overhead).
 #[derive(Clone, Default)]
 pub struct StopCheck {

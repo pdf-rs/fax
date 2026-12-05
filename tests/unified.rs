@@ -1,9 +1,13 @@
 mod common;
 
 use common::{decode_pbm_sha256, read_hex_fixture};
-use fax::decoder::{decode_g3, decode_g4, pels};
-use fax::unified::{decode, DecodeOptions, EncodingMode, Error, Limits};
-use fax::{BitWriter, Bits, Color, VecWriter};
+use fax::decoder::decode_g3;
+use fax::decoder::decode_g4;
+use fax::unified::{
+    decode, decode_slice, pack_row_with_tail, pels, Color, DecodeOptions, Decoder, EncodingMode,
+    Error, Limits, SliceDecoder, StopCheck, StopReason, TailBits, Termination,
+};
+use fax::{BitWriter, Bits, VecWriter};
 
 const BW_GOPHER_PBM_SHA256: &str =
     "7bffdc961fad558d11d0d6320421b3c7c7a7975a3561f9941b0cd058d61813d9";
@@ -34,7 +38,7 @@ fn unified_g4_matches_legacy() {
     })
     .unwrap();
 
-    let opts = DecodeOptions::new(EncodingMode::Group4, 20, Some(3));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 20);
     let mut unified = Vec::new();
     decode(data.iter().copied(), opts, |t| unified.push(t.to_vec())).unwrap();
     assert_eq!(legacy, unified);
@@ -77,7 +81,7 @@ fn unified_g3_matches_legacy() {
     })
     .unwrap();
 
-    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8);
     let mut unified = Vec::new();
     decode(data.iter().copied(), opts, |t| unified.push(t.to_vec())).unwrap();
     assert_eq!(unified, vec![vec![4]]);
@@ -88,9 +92,9 @@ fn unified_g3_matches_legacy() {
 #[test]
 fn g3_2d_basic() {
     let strip = read_hex_fixture("tiff/libtiff-g3-2d-176x8.raw.hex");
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_2D, 176, Some(8));
-    opts.end_of_block = false;
-    opts.black_is_1 = true;
+    let opts = DecodeOptions::new(EncodingMode::Group3_2D, 176)
+        .with_height(8)
+        .with_black_is_1(true);
     let (lines, hash) = decode_pbm_sha256(&strip, opts);
     assert_eq!(lines, 8);
     assert_eq!(hash, G3_2D_176X8_PBM_SHA256);
@@ -99,18 +103,16 @@ fn g3_2d_basic() {
 #[test]
 fn limits_max_pixels() {
     let data = [0u8; 64];
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 1000, Some(1000));
-    opts.end_of_block = false;
-    opts.limits = Some(Limits::new(Some(100), None));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 1000)
+        .with_height(1000)
+        .with_limits(Some(Limits::new(Some(100), None)));
     let result = decode(data.iter().copied(), opts, |_| {});
     assert!(matches!(result, Err(Error::LimitExceeded)));
 }
 
 // ---- Contract regression tests ----
 
-use fax::decoder::DecodeStatus;
 use fax::maps::{black, mode, white, Mode, EDFB_HALF, EOL};
-use fax::unified::Decoder;
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::rc::Rc;
@@ -264,18 +266,18 @@ fn assert_canonical(row: &[u32], width: u32) {
 fn iterator_and_callback_parity_on_g3_rtc_final_row() {
     let data = encode_g3_1d(&[&[4], &[2, 6]], 8, true);
 
-    // Direct Decoder::advance() must yield Incomplete for BOTH rows (including
-    // the final row right before RTC), then End with no extra row.
-    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
+    // Direct Decoder::next_row() must yield Some for BOTH rows (including
+    // the final row right before RTC), then None with no extra row.
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8);
     let mut dec =
         Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
     let mut via_iter = Vec::new();
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        assert_canonical(dec.transitions(), 8);
-        via_iter.push(dec.transitions().to_vec());
+    while let Some(row) = dec.next_row().unwrap() {
+        assert_canonical(row.transitions(), 8);
+        via_iter.push(row.transitions().to_vec());
     }
-    // Calling advance() again after End stays End.
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    // Calling next_row() again after None stays None.
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.lines_decoded(), 2);
 
     let mut via_cb = Vec::new();
@@ -291,14 +293,14 @@ fn rtc_final_row_respects_pixel_and_input_limits_before_commit() {
 
     // 1. Pixel budget allows row 0 (8 px) but rejects row 1 (16 > 12) BEFORE
     // committing row 1, even though row 1 is followed by RTC.
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
-    opts.limits = Some(Limits::new(Some(12), None));
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8)
+        .with_limits(Some(Limits::new(Some(12), None)));
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    let row0 = dec.next_row().unwrap().expect("row 0");
+    assert_eq!(row0.transitions(), &[4]);
     assert_eq!(dec.lines_decoded(), 1);
-    assert_eq!(dec.transitions(), &[4]);
 
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(dec.lines_decoded(), 1, "rejected row must not be committed");
     assert_eq!(
         dec.transitions(),
@@ -310,41 +312,41 @@ fn rtc_final_row_respects_pixel_and_input_limits_before_commit() {
     // fail with LimitExceeded without pulling past budget.
     let tight = data.len() - 1;
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
-    opts.limits = Some(Limits::new(None, Some(tight)));
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8)
+        .with_limits(Some(Limits::new(None, Some(tight))));
     let mut dec = Decoder::new(CountingIter::new(&data, Rc::clone(&pulled)), opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    assert!(dec.next_row().unwrap().is_some());
+    assert!(dec.next_row().unwrap().is_some());
     assert_eq!(dec.lines_decoded(), 2);
 
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(dec.lines_decoded(), 2);
     assert!(pulled.get() <= tight, "pulled {} > {}", pulled.get(), tight);
-    assert_eq!(dec.bytes_consumed(), pulled.get());
+    assert_eq!(dec.bytes_loaded(), pulled.get());
 }
 
 #[test]
 fn early_markers_marker_precedence_and_zero_row_streams() {
-    // PDF marker precedence: a valid 2-row G4 stream + EOFB with end_of_block=true
-    // emits BOTH rows even when options.rows=Some(1), and emits EXACTLY 2 rows
-    // (no callback-only white padding) when options.rows=Some(3).
+    // PDF marker termination: a valid 2-row G4 stream + EOFB with Termination::Marker
+    // emits BOTH rows cleanly, and Height(3) stops at early EOFB without white padding.
     let g4_two = vec![
         vec![Color::Black, Color::Black, Color::White, Color::White],
         vec![Color::White, Color::Black, Color::Black, Color::White],
     ];
     let g4_two_data = encode_g4_rows(&g4_two, 4, true);
 
-    for declared_rows in [Some(1), Some(3), None] {
-        let mut opts = DecodeOptions::new(EncodingMode::Group4, 4, declared_rows);
-        opts.limits.as_mut().unwrap().max_pixels = Some(8);
+    for term in [Termination::Marker, Termination::Height(3)] {
+        let opts = DecodeOptions::new(EncodingMode::Group4, 4)
+            .with_termination(term)
+            .with_limits(Some(Limits::new(Some(12), None)));
         let mut dec = Decoder::new(
             g4_two_data.iter().copied().map(Ok::<u8, Infallible>),
             opts.clone(),
         )
         .unwrap();
         let mut via_iter = Vec::new();
-        while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-            via_iter.push(dec.transitions().to_vec());
+        while let Some(row) = dec.next_row().unwrap() {
+            via_iter.push(row.transitions().to_vec());
         }
         let mut via_cb = Vec::new();
         decode(g4_two_data.iter().copied(), opts, |t| {
@@ -354,22 +356,22 @@ fn early_markers_marker_precedence_and_zero_row_streams() {
         assert_eq!(
             via_iter,
             vec![vec![0, 2], vec![1, 3]],
-            "G4 marker precedence mismatch for rows={:?}",
-            declared_rows
+            "G4 termination mismatch for {:?}",
+            term
         );
         assert_eq!(
             via_cb, via_iter,
-            "decode() must match Decoder::advance() without white padding for rows={:?}",
-            declared_rows
+            "decode() must match Decoder::next_row() without white padding for {:?}",
+            term
         );
     }
 
-    // Same marker precedence for G3 1D + RTC: rows=Some(1) emits both rows;
-    // rows=Some(3) emits exactly 2 rows with no white padding.
+    // Same for G3 1D + RTC.
     let g3_two_data = encode_g3_1d(&[&[2], &[1, 3]], 4, true);
-    for declared_rows in [Some(1), Some(3), None] {
-        let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 4, declared_rows);
-        opts.limits.as_mut().unwrap().max_pixels = Some(8);
+    for term in [Termination::Marker, Termination::Height(3)] {
+        let opts = DecodeOptions::new(EncodingMode::Group3_1D, 4)
+            .with_termination(term)
+            .with_limits(Some(Limits::new(Some(12), None)));
         let mut cb_rows = Vec::new();
         decode(g3_two_data.iter().copied(), opts, |t| {
             cb_rows.push(t.to_vec())
@@ -378,7 +380,7 @@ fn early_markers_marker_precedence_and_zero_row_streams() {
         assert_eq!(cb_rows, vec![vec![2], vec![1, 3]]);
     }
 
-    // G3 2D early RTC: 1D row + 6x(EOL + tag=1), rows=Some(3) -> exactly 1 row (no padding).
+    // G3 2D early RTC: 1D row + 6x(EOL + tag=1) with Height(3) -> exactly 1 row (no padding).
     let mut w = VecWriter::new();
     w.write(EOL).unwrap();
     w.write(Bits { data: 1, len: 1 }).unwrap(); // tag=1 (1D)
@@ -389,8 +391,9 @@ fn early_markers_marker_precedence_and_zero_row_streams() {
         w.write(Bits { data: 1, len: 1 }).unwrap();
     }
     let g3_2d_data = w.finish();
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_2D, 4, Some(3));
-    opts.limits.as_mut().unwrap().max_pixels = Some(4);
+    let opts = DecodeOptions::new(EncodingMode::Group3_2D, 4)
+        .with_height(3)
+        .with_limits(Some(Limits::new(Some(12), None)));
     let mut cb_rows = Vec::new();
     decode(g3_2d_data.iter().copied(), opts, |t| {
         assert_canonical(t, 4);
@@ -406,10 +409,10 @@ fn early_markers_marker_precedence_and_zero_row_streams() {
     let empty_g4 = w.finish();
     let mut dec = Decoder::new(
         empty_g4.iter().copied().map(Ok::<u8, Infallible>),
-        DecodeOptions::new(EncodingMode::Group4, 8, None),
+        DecodeOptions::new(EncodingMode::Group4, 8),
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.lines_decoded(), 0);
 
     let mut w = VecWriter::new();
@@ -419,16 +422,17 @@ fn early_markers_marker_precedence_and_zero_row_streams() {
     let empty_g3 = w.finish();
     let mut dec = Decoder::new(
         empty_g3.iter().copied().map(Ok::<u8, Infallible>),
-        DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+        DecodeOptions::new(EncodingMode::Group3_1D, 8),
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.lines_decoded(), 0);
 }
 
 #[test]
 fn missing_marker_policy_and_invalid_options() {
-    // G4 strip without EOFB: rejected under end_of_block=true, accepted under false + rows=Some.
+    // G4 strip without EOFB: rejected under Termination::Marker (allow_eof=false),
+    // accepted under Termination::Height(2) or Termination::Eof.
     let g4_rows = vec![
         vec![Color::White, Color::Black, Color::Black, Color::White],
         vec![Color::Black, Color::White, Color::White, Color::Black],
@@ -438,21 +442,12 @@ fn missing_marker_policy_and_invalid_options() {
     assert!(matches!(
         decode(
             no_eofb.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group4, 4, None),
+            DecodeOptions::new(EncodingMode::Group4, 4),
             |_| {}
         ),
         Err(Error::Invalid)
     ));
-    assert!(matches!(
-        decode(
-            no_eofb.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group4, 4, Some(2)),
-            |_| {}
-        ),
-        Err(Error::Invalid)
-    ));
-    let mut tiff_opts = DecodeOptions::new(EncodingMode::Group4, 4, Some(2));
-    tiff_opts.end_of_block = false;
+    let tiff_opts = DecodeOptions::new(EncodingMode::Group4, 4).with_height(2);
     let mut got = Vec::new();
     decode(no_eofb.iter().copied(), tiff_opts, |t| {
         got.push(pels(t, 4).collect::<Vec<_>>())
@@ -460,7 +455,15 @@ fn missing_marker_policy_and_invalid_options() {
     .unwrap();
     assert_eq!(got, g4_rows);
 
-    // G3 strip with 1 trailing EOL but no 6-EOL RTC: rejected under end_of_block=true.
+    let eof_opts = DecodeOptions::new(EncodingMode::Group4, 4).with_termination(Termination::Eof);
+    let mut got_eof = Vec::new();
+    decode(no_eofb.iter().copied(), eof_opts, |t| {
+        got_eof.push(pels(t, 4).collect::<Vec<_>>())
+    })
+    .unwrap();
+    assert_eq!(got_eof, g4_rows);
+
+    // G3 strip with 1 trailing EOL but no 6-EOL RTC: rejected under Termination::Marker.
     let mut w = VecWriter::new();
     w.write(EOL).unwrap();
     write_run(&mut w, Color::White, 4);
@@ -470,43 +473,24 @@ fn missing_marker_policy_and_invalid_options() {
     assert!(matches!(
         decode(
             single_eol.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 8, Some(1)),
-            |_| {}
-        ),
-        Err(Error::Invalid)
-    ));
-    assert!(matches!(
-        decode(
-            single_eol.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+            DecodeOptions::new(EncodingMode::Group3_1D, 8),
             |_| {}
         ),
         Err(Error::Invalid)
     ));
 
-    // Invalid DecodeOptions fail before reading any bytes.
+    // Invalid DecodeOptions (columns == 0) fail before reading any bytes.
     let pulled = Rc::new(Cell::new(0));
     let res = Decoder::new(
         CountingIter::new(&[0u8; 8], Rc::clone(&pulled)),
-        DecodeOptions::new(EncodingMode::Group4, 0, Some(1)),
+        DecodeOptions::new(EncodingMode::Group4, 0).with_height(1),
     );
     assert!(matches!(res, Err(Error::Invalid)));
     assert_eq!(pulled.get(), 0);
 
-    let mut no_rows_no_eob = DecodeOptions::new(EncodingMode::Group4, 8, None);
-    no_rows_no_eob.end_of_block = false;
-    let res = Decoder::new(
-        CountingIter::new(&[0u8; 8], Rc::clone(&pulled)),
-        no_rows_no_eob,
-    );
-    assert!(matches!(res, Err(Error::Invalid)));
-    assert_eq!(pulled.get(), 0);
-
-    // G3 with end_of_line=false and end_of_block=true is the PDF default and
+    // G3 with end_of_line=false and Termination::Marker is the PDF default and
     // is accepted (stopping at RTC, or clean EOF when allow_eof=true).
-    let mut g3_no_eol_eob = DecodeOptions::new(EncodingMode::Group3_1D, 8, Some(1));
-    g3_no_eol_eob.end_of_line = false;
-    g3_no_eol_eob.end_of_block = true;
+    let g3_no_eol_eob = DecodeOptions::new(EncodingMode::Group3_1D, 8).with_end_of_line(false);
     let mut w = VecWriter::new();
     write_run(&mut w, Color::White, 4);
     write_run(&mut w, Color::Black, 4);
@@ -526,36 +510,35 @@ fn missing_marker_policy_and_invalid_options() {
 fn one_byte_counting_iterator_and_strict_read_budgets() {
     // 1. max_input_bytes = Some(0): never pulls a single byte (G3 or G4).
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
-    opts.limits = Some(Limits::new(None, Some(0)));
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8)
+        .with_limits(Some(Limits::new(None, Some(0))));
     let mut dec = Decoder::new(CountingIter::new(&[0x00, 0x10], Rc::clone(&pulled)), opts).unwrap();
     assert_eq!(pulled.get(), 0);
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(pulled.get(), 0);
 
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
-    opts.limits = Some(Limits::new(None, Some(0)));
+    let opts =
+        DecodeOptions::new(EncodingMode::Group4, 8).with_limits(Some(Limits::new(None, Some(0))));
     let mut dec = Decoder::new(CountingIter::new(&[0x80, 0x00], Rc::clone(&pulled)), opts).unwrap();
     assert_eq!(pulled.get(), 0);
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(pulled.get(), 0);
 
-    // 2. rows=Some(0), end_of_block=false pulls 0 bytes.
+    // 2. Termination::Height(0) pulls 0 bytes.
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, Some(0));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group4, 8).with_height(0);
     let mut dec = Decoder::new(CountingIter::new(&[0xFF; 8], Rc::clone(&pulled)), opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(pulled.get(), 0);
 
     // 3. Initial zero-fill EOL skip honors max_input_bytes=Some(4) without over-reading.
     let zeros = vec![0u8; 64];
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, None);
-    opts.limits = Some(Limits::new(None, Some(4)));
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8)
+        .with_limits(Some(Limits::new(None, Some(4))));
     let mut dec = Decoder::new(CountingIter::new(&zeros, Rc::clone(&pulled)), opts).unwrap();
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(pulled.get(), 4);
 
     // 4. Exact-length G4 strip followed by 64 trailing bytes succeeds with
@@ -571,21 +554,21 @@ fn one_byte_counting_iterator_and_strict_read_budgets() {
     let mut padded = strip.clone();
     padded.extend_from_slice(&[0xAA; 64]);
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 4, Some(2));
-    opts.end_of_block = false;
-    opts.limits = Some(Limits::new(None, Some(strip.len())));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 4)
+        .with_height(2)
+        .with_limits(Some(Limits::new(None, Some(strip.len()))));
     let mut dec = Decoder::new(CountingIter::new(&padded, Rc::clone(&pulled)), opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_some());
+    assert!(dec.next_row().unwrap().is_some());
+    assert!(dec.next_row().unwrap().is_none());
     assert!(pulled.get() <= strip.len());
-    assert_eq!(dec.bytes_consumed(), pulled.get());
+    assert_eq!(dec.bytes_loaded(), pulled.get());
 
     // 5. Lookahead capped at 1 byte when max_input_bytes = Some(1).
     let pulled = Rc::new(Cell::new(0));
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 1, Some(1));
-    opts.end_of_block = false;
-    opts.limits = Some(Limits::new(None, Some(1)));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 1)
+        .with_height(1)
+        .with_limits(Some(Limits::new(None, Some(1))));
     // Single white pixel = V(0) = 1 bit (`0x80`).
     let mut dec = Decoder::new(
         CountingIter::new(&[0x80, 0xFF, 0xFF], Rc::clone(&pulled)),
@@ -593,25 +576,25 @@ fn one_byte_counting_iterator_and_strict_read_budgets() {
     )
     .unwrap();
     assert_eq!(pulled.get(), 1);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert!(dec.transitions().is_empty());
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    let row = dec.next_row().unwrap().expect("row 0");
+    assert!(row.transitions().is_empty());
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(pulled.get(), 1);
 
-    // 6. Exact max_pixels with rows=None succeeds on G4 with EOFB, while max_pixels-1
+    // 6. Exact max_pixels with Termination::Marker succeeds on G4 with EOFB, while max_pixels-1
     // rejects row 1 before committing.
     let g4_2rows = encode_g4_rows(&[vec![Color::White; 4], vec![Color::Black; 4]], 4, true);
-    let mut exact = DecodeOptions::new(EncodingMode::Group4, 4, None);
-    exact.limits = Some(Limits::new(Some(8), None));
+    let exact =
+        DecodeOptions::new(EncodingMode::Group4, 4).with_limits(Some(Limits::new(Some(8), None)));
     let mut rows = Vec::new();
     decode(g4_2rows.iter().copied(), exact, |t| rows.push(t.to_vec())).unwrap();
     assert_eq!(rows, vec![vec![], vec![0]]);
 
-    let mut short = DecodeOptions::new(EncodingMode::Group4, 4, None);
-    short.limits = Some(Limits::new(Some(7), None));
+    let short =
+        DecodeOptions::new(EncodingMode::Group4, 4).with_limits(Some(Limits::new(Some(7), None)));
     let mut dec = Decoder::new(g4_2rows.iter().copied().map(Ok::<u8, Infallible>), short).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(dec.next_row().unwrap().is_some());
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
     assert_eq!(dec.lines_decoded(), 1);
 }
 
@@ -621,7 +604,7 @@ fn mid_read_io_errors_are_preserved() {
     let pulled = Rc::new(Cell::new(0));
     let res = Decoder::new(
         CountingIter::with_error_at(&[0x80, 0x00], Rc::clone(&pulled), 0, 11),
-        DecodeOptions::new(EncodingMode::Group4, 8, None),
+        DecodeOptions::new(EncodingMode::Group4, 8),
     );
     assert!(matches!(res, Err(Error::Reader(IoErr(11)))));
 
@@ -629,10 +612,10 @@ fn mid_read_io_errors_are_preserved() {
     let pulled = Rc::new(Cell::new(0));
     let mut dec = Decoder::new(
         CountingIter::with_error_at(&[0x00, 0x00, 0x00, 0x10], Rc::clone(&pulled), 2, 22),
-        DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+        DecodeOptions::new(EncodingMode::Group3_1D, 8),
     )
     .unwrap();
-    assert!(matches!(dec.advance(), Err(Error::Reader(IoErr(22)))));
+    assert!(matches!(dec.next_row(), Err(Error::Reader(IoErr(22)))));
 
     // 3. Mid-row G4 error inside maps::mode / maps::white/black lookup.
     let g4 = read_hex_fixture("go/bw-gopher-g4.raw.hex");
@@ -640,14 +623,14 @@ fn mid_read_io_errors_are_preserved() {
     let pulled = Rc::new(Cell::new(0));
     let mut dec = Decoder::new(
         CountingIter::with_error_at(&g4, Rc::clone(&pulled), 10, 33),
-        DecodeOptions::new(EncodingMode::Group4, 153, Some(55)),
+        DecodeOptions::new(EncodingMode::Group4, 153),
     )
     .unwrap();
     let mut saw = None;
     loop {
-        match dec.advance() {
-            Ok(DecodeStatus::Incomplete) => {}
-            Ok(DecodeStatus::End) => break,
+        match dec.next_row() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
             Err(e) => {
                 saw = Some(e);
                 break;
@@ -660,14 +643,14 @@ fn mid_read_io_errors_are_preserved() {
     let pulled = Rc::new(Cell::new(0));
     let mut dec = Decoder::new(
         CountingIter::with_error_at(&g3, Rc::clone(&pulled), 12, 44),
-        DecodeOptions::new(EncodingMode::Group3_1D, 153, Some(55)),
+        DecodeOptions::new(EncodingMode::Group3_1D, 153),
     )
     .unwrap();
     let mut saw = None;
     loop {
-        match dec.advance() {
-            Ok(DecodeStatus::Incomplete) => {}
-            Ok(DecodeStatus::End) => break,
+        match dec.next_row() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
             Err(e) => {
                 saw = Some(e);
                 break;
@@ -682,12 +665,12 @@ fn mid_read_io_errors_are_preserved() {
     let pulled = Rc::new(Cell::new(0));
     let mut dec = Decoder::new(
         CountingIter::with_error_at(&g3, Rc::clone(&pulled), err_at, 55),
-        DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+        DecodeOptions::new(EncodingMode::Group3_1D, 8),
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    assert!(dec.next_row().unwrap().is_some());
     assert_eq!(dec.lines_decoded(), 1);
-    assert!(matches!(dec.advance(), Err(Error::Reader(IoErr(55)))));
+    assert!(matches!(dec.next_row(), Err(Error::Reader(IoErr(55)))));
     assert_eq!(dec.lines_decoded(), 1);
 }
 
@@ -705,7 +688,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             short_1d.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+            DecodeOptions::new(EncodingMode::Group3_1D, 8),
             |_| {}
         ),
         Err(Error::Invalid)
@@ -722,7 +705,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             long_1d.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+            DecodeOptions::new(EncodingMode::Group3_1D, 8),
             |_| {}
         ),
         Err(Error::Invalid)
@@ -741,7 +724,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             zero_interior.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 8, None),
+            DecodeOptions::new(EncodingMode::Group3_1D, 8),
             |_| {}
         ),
         Err(Error::Invalid)
@@ -755,8 +738,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     w.write(mode::encode(Mode::Vertical(1)).unwrap()).unwrap();
     w.write(EDFB_HALF).unwrap();
     w.write(EDFB_HALF).unwrap();
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(2));
-    opts.limits = None;
+    let opts = DecodeOptions::new(EncodingMode::Group4, width).with_limits(None);
     let mut lines = Vec::new();
     decode(w.finish().iter().copied(), opts, |t| lines.push(t.to_vec())).unwrap();
     assert_eq!(lines, vec![vec![0x7fff_ffff], vec![]]);
@@ -781,7 +763,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             non_mono.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group4, 24, Some(2)),
+            DecodeOptions::new(EncodingMode::Group4, 24),
             |_| {}
         ),
         Err(Error::Invalid)
@@ -795,7 +777,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             ext.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group4, 8, Some(1)),
+            DecodeOptions::new(EncodingMode::Group4, 8),
             |_| {}
         ),
         Err(Error::Unsupported)
@@ -810,7 +792,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     assert!(matches!(
         decode(
             g3_2d_premature.iter().copied(),
-            DecodeOptions::new(EncodingMode::Group3_2D, 16, Some(1)),
+            DecodeOptions::new(EncodingMode::Group3_2D, 16),
             |_| {}
         ),
         Err(Error::Invalid)
@@ -834,7 +816,7 @@ fn width_mode_and_vertical_monotonicity_cases() {
     let mut lines = Vec::new();
     decode(
         w.finish().iter().copied(),
-        DecodeOptions::new(EncodingMode::Group4, 16, Some(2)),
+        DecodeOptions::new(EncodingMode::Group4, 16),
         |t| {
             assert_canonical(t, 16);
             lines.push(t.to_vec());
@@ -852,24 +834,24 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
     let g3_2d = read_hex_fixture("tiff/libtiff-g3-2d-176x8.raw.hex");
 
     let g4_lsb: Vec<u8> = g4.iter().map(|b| b.reverse_bits()).collect();
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 153, Some(55));
-    opts.msb_first = false;
-    opts.black_is_1 = true;
+    let opts = DecodeOptions::new(EncodingMode::Group4, 153)
+        .with_msb_first(false)
+        .with_black_is_1(true);
     let (_, hash) = decode_pbm_sha256(&g4_lsb, opts);
     assert_eq!(hash, BW_GOPHER_PBM_SHA256);
 
     let g3_lsb: Vec<u8> = g3.iter().map(|b| b.reverse_bits()).collect();
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 153, Some(55));
-    opts.msb_first = false;
-    opts.black_is_1 = true;
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 153)
+        .with_msb_first(false)
+        .with_black_is_1(true);
     let (_, hash) = decode_pbm_sha256(&g3_lsb, opts);
     assert_eq!(hash, BW_GOPHER_PBM_SHA256);
 
     let g3_2d_lsb: Vec<u8> = g3_2d.iter().map(|b| b.reverse_bits()).collect();
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_2D, 176, Some(8));
-    opts.end_of_block = false;
-    opts.msb_first = false;
-    opts.black_is_1 = true;
+    let opts = DecodeOptions::new(EncodingMode::Group3_2D, 176)
+        .with_height(8)
+        .with_msb_first(false)
+        .with_black_is_1(true);
     let (_, hash) = decode_pbm_sha256(&g3_2d_lsb, opts);
     assert_eq!(hash, G3_2D_176X8_PBM_SHA256);
 
@@ -888,8 +870,7 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
         w.write(EOL).unwrap();
     }
     let pdf_aligned = w.finish();
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 36, Some(2));
-    opts.rows_are_byte_aligned = true;
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 36).with_byte_aligned(true);
     let mut lines = Vec::new();
     decode(pdf_aligned.iter().copied(), opts, |t| {
         assert_canonical(t, 36);
@@ -899,7 +880,7 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
     assert_eq!(lines, vec![vec![22], vec![29]]);
 
     // 3. TIFF T4Options bit 2 (FILLBITS: fill zeros BEFORE EOL so EOL lands on byte boundary)
-    // works identically with rows_are_byte_aligned = true and false.
+    // works identically with byte_aligned = true and false.
     let mut w = VecWriter::new();
     w.write(Bits { data: 0, len: 4 }).unwrap();
     w.write(EOL).unwrap(); // 16 bits -> ends on byte boundary
@@ -913,8 +894,7 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
     }
     let fillbits_g3 = w.finish();
     for aligned in [false, true] {
-        let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 8, Some(1));
-        opts.rows_are_byte_aligned = aligned;
+        let opts = DecodeOptions::new(EncodingMode::Group3_1D, 8).with_byte_aligned(aligned);
         let mut lines = Vec::new();
         decode(fillbits_g3.iter().copied(), opts, |t| {
             lines.push(t.to_vec())
@@ -926,13 +906,9 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
 
 #[test]
 fn eof_budget_probe_does_not_drop_extra_byte_and_report_clean_eof() {
-    use fax::decoder::DecodeStatus;
-    use fax::maps::{mode, Mode};
-    use fax::unified::Decoder;
-
     // 1-row G4 stream: V(0) (1 bit '1') + 7 zero pad bits = 1 byte (0x80),
     // followed by 1 extra byte (0x80) that sits past max_input_bytes = 1.
-    // With rows_are_byte_aligned = true and allow_eof = true, prepare_g4_row
+    // With byte_aligned = true and allow_eof = true, prepare_g4_row
     // calls at_clean_eof() both before and after align_to_byte(). The second
     // check must NOT probe again and falsely report clean End.
     let mut w = VecWriter::new();
@@ -943,24 +919,20 @@ fn eof_budget_probe_does_not_drop_extra_byte_and_report_clean_eof() {
     let data = w.finish();
     assert_eq!(data.len(), 2);
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
-    opts.rows_are_byte_aligned = true;
-    opts.allow_eof = true;
-    opts.limits = Some(Limits::new(Some(1024), Some(1)));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 8)
+        .with_byte_aligned(true)
+        .with_allow_eof(true)
+        .with_limits(Some(Limits::new(Some(1024), Some(1))));
 
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    // Second advance hits max_input_bytes = 1 with 1 unread byte remaining:
-    // must return LimitExceeded, never a false End.
-    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+    assert!(dec.next_row().unwrap().is_some());
+    // Second next_row hits max_input_bytes = 1 with 1 unread byte remaining:
+    // must return LimitExceeded, never a false None.
+    assert!(matches!(dec.next_row(), Err(Error::LimitExceeded)));
 }
 
 #[test]
 fn split_g4_eofb_does_not_prefetch_past_marker() {
-    use fax::decoder::DecodeStatus;
-    use fax::maps::{mode, Mode, EDFB_HALF};
-    use fax::unified::Decoder;
-
     struct FailingAfter {
         bytes: Vec<u8>,
         pos: usize,
@@ -996,12 +968,11 @@ fn split_g4_eofb_does_not_prefetch_past_marker() {
         let bytes = w.finish();
         let expected_len = bytes.len();
 
-        let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
-        opts.end_of_line = true;
+        let opts = DecodeOptions::new(EncodingMode::Group4, 8).with_end_of_line(true);
         let mut dec = Decoder::new(FailingAfter { bytes, pos: 0 }, opts).unwrap();
-        assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-        assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
-        assert_eq!(dec.bytes_consumed(), expected_len);
+        assert!(dec.next_row().unwrap().is_some());
+        assert!(dec.next_row().unwrap().is_none());
+        assert_eq!(dec.bytes_loaded(), expected_len);
     }
 
     // Case 2: Group 4 with end_of_line = false and fill-padded EOFB (extra zero
@@ -1019,18 +990,16 @@ fn split_g4_eofb_does_not_prefetch_past_marker() {
         let bytes = w.finish();
         let expected_len = bytes.len();
 
-        let opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
+        let opts = DecodeOptions::new(EncodingMode::Group4, 8);
         let mut dec = Decoder::new(FailingAfter { bytes, pos: 0 }, opts).unwrap();
-        assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-        assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
-        assert_eq!(dec.bytes_consumed(), expected_len);
+        assert!(dec.next_row().unwrap().is_some());
+        assert!(dec.next_row().unwrap().is_none());
+        assert_eq!(dec.bytes_loaded(), expected_len);
     }
 }
 
 #[test]
 fn dense_reference_horizontal_jump_matches_expected() {
-    use fax::maps::{mode, Mode};
-
     // Dense alternating reference row (10,000 transitions), followed by a 2D row
     // that skips 9,990 pixels in a single Horizontal mode and finishes with V(0)s.
     let width = 10_000u32;
@@ -1051,8 +1020,7 @@ fn dense_reference_horizontal_jump_matches_expected() {
     }
     let data = w.finish();
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(2));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group4, width).with_height(2);
     let mut rows = Vec::new();
     decode(data.iter().copied(), opts, |t| {
         assert_canonical(t, width);
@@ -1069,9 +1037,6 @@ fn dense_reference_horizontal_jump_matches_expected() {
 
 #[test]
 fn overwide_makeup_chain_rejects_immediately() {
-    use fax::maps::{black, mode, white, Mode};
-    use fax::unified::Decoder;
-
     // 10,000 copies of White make-up 64 on a 16-pixel-wide 1D row must fail
     // immediately on the first make-up code, without reading the remaining bytes.
     let mut w = VecWriter::new();
@@ -1081,15 +1046,15 @@ fn overwide_makeup_chain_rejects_immediately() {
     }
     let data = w.finish();
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
-    opts.end_of_line = false;
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 16)
+        .with_height(1)
+        .with_end_of_line(false);
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
-    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(matches!(dec.next_row(), Err(Error::Invalid)));
     assert!(
-        dec.bytes_consumed() <= 4,
-        "overwide 1D make-up chain consumed {} bytes",
-        dec.bytes_consumed()
+        dec.bytes_loaded() <= 4,
+        "overwide 1D make-up chain loaded {} bytes",
+        dec.bytes_loaded()
     );
 
     // Same for 2D Horizontal mode (both white and black make-up chains).
@@ -1099,14 +1064,13 @@ fn overwide_makeup_chain_rejects_immediately() {
         w.write(w64).unwrap();
     }
     let data = w.finish();
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 16, Some(1));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group4, 16).with_height(1);
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
-    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(matches!(dec.next_row(), Err(Error::Invalid)));
     assert!(
-        dec.bytes_consumed() <= 4,
-        "overwide 2D H white make-up chain consumed {} bytes",
-        dec.bytes_consumed()
+        dec.bytes_loaded() <= 4,
+        "overwide 2D H white make-up chain loaded {} bytes",
+        dec.bytes_loaded()
     );
 
     let mut w = VecWriter::new();
@@ -1117,23 +1081,18 @@ fn overwide_makeup_chain_rejects_immediately() {
         w.write(b64).unwrap();
     }
     let data = w.finish();
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 16, Some(1));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group4, 16).with_height(1);
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
-    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(matches!(dec.next_row(), Err(Error::Invalid)));
     assert!(
-        dec.bytes_consumed() <= 6,
-        "overwide 2D H black make-up chain consumed {} bytes",
-        dec.bytes_consumed()
+        dec.bytes_loaded() <= 6,
+        "overwide 2D H black make-up chain loaded {} bytes",
+        dec.bytes_loaded()
     );
 }
 
 #[test]
 fn markerless_final_row_respects_16bit_lookahead() {
-    use fax::decoder::DecodeStatus;
-    use fax::maps::{mode, Mode};
-    use fax::unified::Decoder;
-
     struct FailAt {
         bytes: Vec<u8>,
         pos: usize,
@@ -1151,7 +1110,7 @@ fn markerless_final_row_respects_16bit_lookahead() {
         }
     }
 
-    // 2 rows of 8px G4, markerless (end_of_block = false, rows = Some(2)).
+    // 2 rows of 8px G4, markerless (Termination::Height(2)).
     // Row 0 = H(4, 4) -> 10 bits; Row 1 = V(0), V(0) -> 2 bits (total 12 bits = 2 bytes).
     // Provide 2 trailing slack bytes (4 bytes total = 32 bits) before FailAt fires.
     // After bit 10, 16-bit lookahead fills to 22 bits (4 bytes) and stops; a 24-bit
@@ -1166,22 +1125,15 @@ fn markerless_final_row_respects_16bit_lookahead() {
     assert_eq!(bytes.len(), 2);
     bytes.extend_from_slice(&[0x00, 0x00]); // 16-bit lookahead slack, no 5th byte allowed
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, Some(2));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group4, 8).with_height(2);
     let mut dec = Decoder::new(FailAt { bytes, pos: 0 }, opts).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.transitions(), &[4]);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.transitions(), &[4]);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert_eq!(dec.next_row().unwrap().unwrap().transitions(), &[4]);
+    assert_eq!(dec.next_row().unwrap().unwrap().transitions(), &[4]);
+    assert!(dec.next_row().unwrap().is_none());
 }
 
 #[test]
 fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
-    use fax::decoder::DecodeStatus;
-    use fax::unified::{decode_slice, Decoder, StopCheck, StopReason};
-    use std::convert::Infallible;
-
     // 1. Parity across G4, G3 1D, G3 2D, and LSB FillOrder=2 (including >8-byte bulk refills).
     let g4 = read_hex_fixture("go/bw-gopher-g4.raw.hex");
     let g3 = read_hex_fixture("go/bw-gopher-g3.raw.hex");
@@ -1189,37 +1141,30 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
     let g4_lsb: Vec<u8> = g4.iter().map(|b| b.reverse_bits()).collect();
 
     let cases = vec![
-        (
-            g4.clone(),
-            DecodeOptions::new(EncodingMode::Group4, 153, Some(55)),
-        ),
-        (
-            g3.clone(),
-            DecodeOptions::new(EncodingMode::Group3_1D, 153, Some(55)),
-        ),
+        (g4.clone(), DecodeOptions::new(EncodingMode::Group4, 153)),
+        (g3.clone(), DecodeOptions::new(EncodingMode::Group3_1D, 153)),
         (
             g3_2d.clone(),
             DecodeOptions::tiff_group3(176, 8, 1).unwrap(),
         ),
-        (g4_lsb, {
-            let mut o = DecodeOptions::new(EncodingMode::Group4, 153, Some(55));
-            o.msb_first = false;
-            o
-        }),
+        (
+            g4_lsb,
+            DecodeOptions::new(EncodingMode::Group4, 153).with_msb_first(false),
+        ),
     ];
 
     for (data, opts) in cases {
         let mut iter_rows = Vec::new();
         let mut iter_dec =
             Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
-        while let DecodeStatus::Incomplete = iter_dec.advance().unwrap() {
-            iter_rows.push(iter_dec.transitions().to_vec());
+        while let Some(row) = iter_dec.next_row().unwrap() {
+            iter_rows.push(row.transitions().to_vec());
         }
 
         let mut slice_rows = Vec::new();
         let mut slice_dec = Decoder::from_slice(&data, opts.clone()).unwrap();
-        while let DecodeStatus::Incomplete = slice_dec.advance().unwrap() {
-            slice_rows.push(slice_dec.transitions().to_vec());
+        while let Some(row) = slice_dec.next_row().unwrap() {
+            slice_rows.push(row.transitions().to_vec());
         }
         assert_eq!(slice_rows, iter_rows);
         assert_eq!(slice_dec.bytes_used(), iter_dec.bytes_used());
@@ -1234,21 +1179,21 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
     with_trailer.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44]);
     let mut dec = Decoder::from_slice(&with_trailer, DecodeOptions::pdf(-1, 153)).unwrap();
     let mut rows = 0;
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
+    while dec.next_row().unwrap().is_some() {
         rows += 1;
     }
     assert_eq!(rows, 55);
     assert_eq!(dec.bytes_used(), g4.len());
 
     // 3. Strict max_input_bytes enforcement on SliceInput (allow_eof = false).
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 153, None);
-    opts.limits = Some(Limits::new(None, Some(8)));
+    let opts =
+        DecodeOptions::new(EncodingMode::Group4, 153).with_limits(Some(Limits::new(None, Some(8))));
     let mut dec = Decoder::from_slice(&g4, opts).unwrap();
     let mut saw_limit = false;
     loop {
-        match dec.advance() {
-            Ok(DecodeStatus::Incomplete) => {}
-            Ok(DecodeStatus::End) => break,
+        match dec.next_row() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
             Err(Error::LimitExceeded) => {
                 saw_limit = true;
                 break;
@@ -1257,7 +1202,7 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
         }
     }
     assert!(saw_limit);
-    assert!(dec.bytes_consumed() <= 8);
+    assert!(dec.bytes_loaded() <= 8);
 
     // 4. Short (<8 byte) slices work identically without panics.
     let short_strip = [0x0A, 0xE0];
@@ -1269,8 +1214,8 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
     assert_eq!(short_rows, vec![vec![2], vec![3]]);
 
     // 5. StopCheck fires immediately before reading bytes.
-    let mut stop_opts = DecodeOptions::pdf(-1, 153);
-    stop_opts.stop = StopCheck::new(|| Err(StopReason::Cancelled));
+    let stop_opts =
+        DecodeOptions::pdf(-1, 153).with_stop(StopCheck::new(|| Err(StopReason::Cancelled)));
     assert!(matches!(
         Decoder::from_slice(&g4, stop_opts),
         Err(Error::Stopped(StopReason::Cancelled))
@@ -1279,11 +1224,6 @@ fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
 
 #[test]
 fn eof_budget_probe_does_not_inflate_bytes_used() {
-    use fax::decoder::DecodeStatus;
-    use fax::maps::{mode, Mode};
-    use fax::unified::Decoder;
-    use std::convert::Infallible;
-
     // 1-row G4 stream: V(0) (1 bit '1') + 7 zero pad bits = 1 byte (0x80),
     // followed by 1 extra byte past max_input_bytes = 1.
     let mut w = VecWriter::new();
@@ -1294,36 +1234,32 @@ fn eof_budget_probe_does_not_inflate_bytes_used() {
     let data = w.finish();
     assert_eq!(data.len(), 2);
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
-    opts.rows_are_byte_aligned = true;
-    opts.allow_eof = true;
-    opts.limits = Some(Limits::new(Some(1024), Some(1)));
+    let opts = DecodeOptions::new(EncodingMode::Group4, 8)
+        .with_byte_aligned(true)
+        .with_allow_eof(true)
+        .with_limits(Some(Limits::new(Some(1024), Some(1))));
 
     for use_slice in [false, true] {
-        let (status, consumed, used) = if use_slice {
+        let (is_limit, loaded, used) = if use_slice {
             let mut dec = Decoder::from_slice(&data, opts.clone()).unwrap();
-            assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-            let res = dec.advance();
-            (res, dec.bytes_consumed(), dec.bytes_used())
+            assert!(dec.next_row().unwrap().is_some());
+            let is_limit = matches!(dec.next_row(), Err(Error::LimitExceeded));
+            (is_limit, dec.bytes_loaded(), dec.bytes_used())
         } else {
             let mut dec =
                 Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
-            assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-            let res = dec.advance();
-            (res, dec.bytes_consumed(), dec.bytes_used())
+            assert!(dec.next_row().unwrap().is_some());
+            let is_limit = matches!(dec.next_row(), Err(Error::LimitExceeded));
+            (is_limit, dec.bytes_loaded(), dec.bytes_used())
         };
-        assert!(matches!(status, Err(Error::LimitExceeded)));
-        assert_eq!(consumed, 2);
+        assert!(is_limit);
+        assert_eq!(loaded, 2);
         assert!(used <= 1, "bytes_used={} exceeded max_input_bytes=1", used);
     }
 }
 
 #[test]
 fn truncated_eol_prefix_at_budget_returns_limit_exceeded() {
-    use fax::maps::white;
-    use fax::unified::Decoder;
-    use std::convert::Infallible;
-
     // 1D row: 6-bit white(10) = `001110`, followed by 10 zero bits (total 16 bits = 2 bytes),
     // followed by a 3rd byte (0x01) beyond max_input_bytes = 2.
     // After decoding white(10), 10 zero bits remain (`valid == 10`, in `9..=11`).
@@ -1336,34 +1272,31 @@ fn truncated_eol_prefix_at_budget_returns_limit_exceeded() {
     let data = w.finish();
     assert_eq!(data.len(), 3);
 
-    let mut budget_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
-    budget_opts.end_of_line = false;
-    budget_opts.end_of_block = false;
-    budget_opts.limits = Some(Limits::new(None, Some(2)));
+    let budget_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16)
+        .with_height(1)
+        .with_end_of_line(false)
+        .with_limits(Some(Limits::new(None, Some(2))));
 
     let mut iter_dec = Decoder::new(
         data.iter().copied().map(Ok::<u8, Infallible>),
         budget_opts.clone(),
     )
     .unwrap();
-    assert!(matches!(iter_dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(iter_dec.next_row(), Err(Error::LimitExceeded)));
 
     let mut slice_dec = Decoder::from_slice(&data, budget_opts).unwrap();
-    assert!(matches!(slice_dec.advance(), Err(Error::LimitExceeded)));
+    assert!(matches!(slice_dec.next_row(), Err(Error::LimitExceeded)));
 
     // Same 2 bytes at genuine EOF (no byte limit) -> Error::Invalid.
-    let mut eof_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
-    eof_opts.end_of_line = false;
-    eof_opts.end_of_block = false;
+    let eof_opts = DecodeOptions::new(EncodingMode::Group3_1D, 16)
+        .with_height(1)
+        .with_end_of_line(false);
     let mut eof_dec = Decoder::from_slice(&data[..2], eof_opts).unwrap();
-    assert!(matches!(eof_dec.advance(), Err(Error::Invalid)));
+    assert!(matches!(eof_dec.next_row(), Err(Error::Invalid)));
 }
 
 #[test]
 fn from_slice_checked_mode_honors_exact_stop_and_budget_with_bulk_refill() {
-    use fax::decoder::DecodeStatus;
-    use fax::unified::{Decoder, StopCheck, StopReason};
-    use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -1397,23 +1330,28 @@ fn from_slice_checked_mode_honors_exact_stop_and_budget_with_bulk_refill() {
             stream.iter().map(|b| b.reverse_bits()).collect()
         };
         let flag = Arc::new(AtomicBool::new(false));
-        let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(rows));
-        opts.msb_first = msb_first;
-        opts.limits = Some(Limits::new(None, Some(data.len())));
-        opts.stop = StopCheck::from_atomic(flag);
+        let opts = DecodeOptions::new(EncodingMode::Group4, width)
+            .with_msb_first(msb_first)
+            .with_limits(Some(Limits::new(None, Some(data.len()))))
+            .with_stop(StopCheck::from_atomic(flag));
 
         let mut iter_dec =
             Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
         let mut slice_dec = Decoder::from_slice(&data, opts).unwrap();
         let mut count = 0u32;
         loop {
-            let a = iter_dec.advance().unwrap();
-            let b = slice_dec.advance().unwrap();
+            let a = iter_dec
+                .next_row()
+                .unwrap()
+                .map(|r| r.transitions().to_vec());
+            let b = slice_dec
+                .next_row()
+                .unwrap()
+                .map(|r| r.transitions().to_vec());
             assert_eq!(a, b);
-            if a == DecodeStatus::End {
+            if a.is_none() {
                 break;
             }
-            assert_eq!(iter_dec.transitions(), slice_dec.transitions());
             count += 1;
         }
         assert_eq!(count, rows);
@@ -1426,23 +1364,361 @@ fn from_slice_checked_mode_honors_exact_stop_and_budget_with_bulk_refill() {
     let huge_1d = vec![0xFFu8; 16_384];
     let checks = Arc::new(AtomicUsize::new(0));
     let checks_cb = Arc::clone(&checks);
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 1_000_000, Some(1));
-    opts.end_of_line = false;
-    opts.end_of_block = false;
-    // Call 0 = Decoder::from_slice, call 1 = advance(), call 2 = byte 4,096.
-    opts.stop = StopCheck::new(move || {
-        if checks_cb.fetch_add(1, Ordering::Relaxed) >= 2 {
-            Err(StopReason::Cancelled)
-        } else {
-            Ok(())
-        }
-    });
+    // Call 0 = Decoder::from_slice, call 1 = next_row(), call 2 = byte 4,096.
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, 1_000_000)
+        .with_height(1)
+        .with_end_of_line(false)
+        .with_stop(StopCheck::new(move || {
+            if checks_cb.fetch_add(1, Ordering::Relaxed) >= 2 {
+                Err(StopReason::Cancelled)
+            } else {
+                Ok(())
+            }
+        }));
     let mut dec = Decoder::from_slice(&huge_1d, opts).unwrap();
     assert!(matches!(
-        dec.advance(),
+        dec.next_row(),
         Err(Error::Stopped(StopReason::Cancelled))
     ));
-    assert_eq!(dec.bytes_consumed(), 4096);
+    assert_eq!(dec.bytes_loaded(), 4096);
+}
+
+#[test]
+fn row_api_and_tail_bits_policy() {
+    // 4-pixel G4 stream: row 0 = [W, W, B, B] (&[2]), row 1 = [W, W, W, W] (&[]).
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 2);
+    write_run(&mut w, Color::Black, 2);
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 4);
+    write_run(&mut w, Color::Black, 0);
+    w.write(EDFB_HALF).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    let stream = w.finish();
+
+    for (black_is_1, tail_bits, exp_row0, exp_row1) in [
+        (false, TailBits::White, 0b1100_1111u8, 0b1111_1111u8),
+        (false, TailBits::Zero, 0b1100_0000u8, 0b1111_0000u8),
+        (true, TailBits::White, 0b0011_0000u8, 0b0000_0000u8),
+        (true, TailBits::Zero, 0b0011_0000u8, 0b0000_0000u8),
+    ] {
+        let opts = DecodeOptions::pdf(-1, 4)
+            .with_black_is_1(black_is_1)
+            .with_tail_bits(tail_bits);
+        assert_eq!(opts.packed_row_len(), 1);
+        let mut dec = Decoder::from_slice(&stream, opts).unwrap();
+        assert_eq!(dec.packed_row_len(), 1);
+        let mut buf = [0xAAu8; 2];
+
+        let r0 = dec.next_row().unwrap().expect("row 0");
+        assert_eq!(r0.index(), 0);
+        assert_eq!(r0.width(), 4);
+        assert_eq!(r0.packed_len(), 1);
+        assert_eq!(r0.transitions(), &[2]);
+        assert_eq!(
+            r0.pels().collect::<Vec<_>>(),
+            vec![Color::White, Color::White, Color::Black, Color::Black]
+        );
+        r0.pack(&mut buf);
+        assert_eq!(buf, [exp_row0, 0xAA]);
+
+        let r1 = dec.next_row().unwrap().expect("row 1");
+        assert_eq!(r1.index(), 1);
+        assert_eq!(r1.transitions(), &[] as &[u32]);
+        r1.pack(&mut buf);
+        assert_eq!(buf, [exp_row1, 0xAA]);
+
+        assert!(dec.next_row().unwrap().is_none());
+
+        // Verify standalone pack_row_with_tail matches for all widths 1..=17.
+        for width in 1u32..=17 {
+            let len = ((u64::from(width) + 7) / 8) as usize;
+            let mut out = vec![0xAAu8; len];
+            pack_row_with_tail(&[], width, black_is_1, tail_bits, &mut out);
+            let white_bit = u8::from(!black_is_1);
+            let tail_bit = match tail_bits {
+                TailBits::White => white_bit,
+                TailBits::Zero => 0,
+                _ => unreachable!(),
+            };
+            for x in 0..(width as usize) {
+                let bit = (out[x >> 3] >> (7 - (x & 7))) & 1;
+                assert_eq!(bit, white_bit);
+            }
+            for x in (width as usize)..(len * 8) {
+                let bit = (out[x >> 3] >> (7 - (x & 7))) & 1;
+                assert_eq!(bit, tail_bit);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_run_and_pass_vertical_equality_match_libtiff_oracles() {
+    // All 8 fixtures below were cross-checked bit-for-bit against libtiff 4.7.0
+    // (TIFF WhiteIsZero 1-bit packed output, 0 = white, 1 = black).
+    struct OracleCase<'a> {
+        name: &'a str,
+        strip: &'a [u8],
+        width: u32,
+        expected_packed: &'a [u8],
+        expected_rows: &'a [&'a [u32]],
+    }
+    let oracle_cases: &[OracleCase<'_>] = &[
+        // 1. Grana 8x1 witness: leading H(white=0, black=0) + V(0) + EOFB.
+        OracleCase {
+            name: "grana_8x1",
+            strip: &[0x26, 0xA1, 0xBC, 0x00, 0x40, 0x04],
+            width: 8,
+            expected_packed: &[0x00],
+            expected_rows: &[&[]],
+        },
+        // 2. Pass-then-Vertical equality (width 8): Pass moves a0 = b2 = 2
+        //    without emitting a transition; V(-2) against b1 = 4 lands at
+        //    a1 = 2 == a0 as a normal visible transition (verified against
+        //    both libtiff 4.7.0 and Go golang.org/x/image@v0.48.0/ccitt).
+        OracleCase {
+            name: "pass_then_vertical_eq",
+            strip: &[0x23, 0xA2, 0xEC, 0x42, 0x80, 0x08, 0x00, 0x80],
+            width: 8,
+            expected_packed: &[0x4F, 0x3F],
+            expected_rows: &[&[1, 2, 4], &[2]],
+        },
+        // 3. Leading H(0, 0) + H(4, 2), followed by Pass skipping internal [0, 0].
+        OracleCase {
+            name: "leading_h00_pass",
+            strip: &[0x26, 0xA1, 0xB9, 0xBE, 0x3C, 0x00, 0x40, 0x04],
+            width: 8,
+            expected_packed: &[0x0C, 0x0C],
+            expected_rows: &[&[4, 6], &[4, 6]],
+        },
+        // 4. Leading H(0, 0) + H(4, 2), followed by V(0) at start_of_row
+        //    (must not batch across internal [0, 0]).
+        OracleCase {
+            name: "leading_h00_v0",
+            strip: &[0x26, 0xA1, 0xB9, 0xBF, 0xC0, 0x04, 0x00, 0x40],
+            width: 8,
+            expected_packed: &[0x0C, 0xFC],
+            expected_rows: &[&[4, 6], &[0, 6]],
+        },
+        // 5. AccuSoft ImageGear patterns: Row 0 has V(-1) zero-length flip at
+        //    a0 = width - 1 = 7 (`[0, 2, 4, 7, 7]` -> canonical `[0, 2, 4]`);
+        //    Row 1 has V(0) -> 0 followed by H(black=0, white=4) (`[0, 0, 4, 7]`
+        //    -> canonical `[4, 7]`).
+        OracleCase {
+            name: "accusoft_v_minus1_and_h0n",
+            strip: &[0x26, 0xB9, 0x79, 0x64, 0x37, 0xBC, 0x00, 0x40, 0x04],
+            width: 8,
+            expected_packed: &[0xCF, 0x0E],
+            expected_rows: &[&[0, 2, 4], &[4, 7]],
+        },
+        // 6. Pass landing at a0 = 0 over leading [0, 0] with empty `current`,
+        //    followed by V(-2) against b1 = 2 -> a1 = 0 (visible black start
+        //    at 0, not a duplicate pair).
+        OracleCase {
+            name: "pass_to_zero_then_v_zero",
+            strip: &[0x26, 0xA1, 0xB9, 0x7E, 0x21, 0x60, 0x02, 0x00, 0x20],
+            width: 8,
+            expected_packed: &[0x30, 0xF0],
+            expected_rows: &[&[2, 4], &[0, 4]],
+        },
+        // 7. Contrasting already-[0] case: Row 0 = [0, 2]; Row 1 does V(0) -> 0
+        //    (`current = [0]`), then V(-2) against b1 = 2 -> a1 = 0 (duplicate
+        //    `[0, 0]` flips back to white -> canonical `[]`).
+        OracleCase {
+            name: "already_zero_then_v_zero_dup",
+            strip: &[0x26, 0xBE, 0x14, 0x00, 0x40, 0x04],
+            width: 8,
+            expected_packed: &[0xC0, 0x00],
+            expected_rows: &[&[0, 2], &[]],
+        },
+        // 8. LibTIFF run-based reference-line parity after a `[58, 58]` duplicate
+        //    pair (width 59): Row 0 = V(-1)->58, V(-1)->58, V(0)->59 (canonical `[]`,
+        //    internal ref `[58, 58]`); Row 1 = V(0)->58, V(0)->59 => `[58]`
+        //    (matches libtiff 4.7.0 bit-for-bit).
+        OracleCase {
+            name: "libtiff_ref_line_after_dup_pair",
+            strip: &[0x4B, 0x80],
+            width: 59,
+            expected_packed: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20],
+            expected_rows: &[&[], &[58]],
+        },
+    ];
+
+    for case in oracle_cases {
+        let OracleCase {
+            name,
+            strip,
+            width,
+            expected_packed,
+            expected_rows,
+        } = *case;
+        let height = expected_rows.len() as u32;
+        let opts = DecodeOptions::tiff_group4(width, height);
+
+        // Verify SliceDecoder (64-bit bulk refill) matches libtiff packed output
+        // and yields strictly canonical transitions with matching row indices.
+        let mut sdec: SliceDecoder<'_> = Decoder::from_slice(strip, opts.clone()).unwrap();
+        let mut slice_packed = Vec::new();
+        let mut slice_rows = Vec::new();
+        let mut buf = vec![0u8; sdec.packed_row_len()];
+        while let Some(row) = sdec.next_row().unwrap() {
+            assert_eq!(row.index(), slice_rows.len() as u32, "{}", name);
+            assert_canonical(row.transitions(), width);
+            row.pack(&mut buf);
+            slice_packed.extend_from_slice(&buf);
+            slice_rows.push(row.transitions().to_vec());
+        }
+        assert_eq!(slice_packed, expected_packed, "{}: packed vs libtiff", name);
+        let exp: Vec<Vec<u32>> = expected_rows.iter().map(|r| r.to_vec()).collect();
+        assert_eq!(slice_rows, exp, "{}: transitions", name);
+
+        // Verify iterator Decoder::new matches SliceDecoder identically.
+        let mut idec = Decoder::new(strip.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
+        let mut iter_rows = Vec::new();
+        while let Some(row) = idec.next_row().unwrap() {
+            iter_rows.push(row.transitions().to_vec());
+        }
+        assert_eq!(iter_rows, exp, "{}: iterator parity", name);
+    }
+
+    // Leading H(0, 0) is only allowed at start_of_row: a second H(0, 0) mid-row is rejected.
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 0);
+    write_run(&mut w, Color::Black, 0);
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 0);
+    write_run(&mut w, Color::Black, 0);
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    assert_eq!(
+        decode_slice(
+            &w.finish(),
+            DecodeOptions::new(EncodingMode::Group4, 8),
+            |_| {}
+        ),
+        Err(Error::Invalid)
+    );
+
+    // Repeated zero-length vertical flips at the same coordinate (`[x, x, x]`)
+    // remain strictly rejected (both at nonzero x and at x = 0) so row steps stay O(width).
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 4);
+    write_run(&mut w, Color::Black, 3); // a2=7
+    w.write(mode::encode(Mode::Vertical(-1)).unwrap()).unwrap(); // 7 (1st flip)
+    w.write(mode::encode(Mode::Vertical(-1)).unwrap()).unwrap(); // 7 (2nd flip -> Invalid)
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    assert_eq!(
+        decode_slice(
+            &w.finish(),
+            DecodeOptions::new(EncodingMode::Group4, 8),
+            |_| {}
+        ),
+        Err(Error::Invalid)
+    );
+
+    // Same triple-zero rejection at x = 0:
+    // Row 0 = [0, 1, 2, 4] (idx 0=0 B, idx 1=1 W, idx 2=2 B);
+    // Row 1 = V(0)->0, V(-1)->0 (1st flip), V(-2)->0 (2nd flip -> Invalid).
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 0);
+    write_run(&mut w, Color::Black, 1);
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 1);
+    write_run(&mut w, Color::Black, 2);
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.write(mode::encode(Mode::Vertical(-1)).unwrap()).unwrap();
+    w.write(mode::encode(Mode::Vertical(-2)).unwrap()).unwrap();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    w.write(EDFB_HALF).unwrap();
+    assert_eq!(
+        decode_slice(
+            &w.finish(),
+            DecodeOptions::new(EncodingMode::Group4, 8),
+            |_| {}
+        ),
+        Err(Error::Invalid)
+    );
+}
+
+#[test]
+fn error_default_generic_source_chain_and_terminal_latch() {
+    use std::error::Error as StdError;
+
+    // 1. Default generic parameter `Error` == `Error<Infallible>`, plus PartialEq/Eq/Clone.
+    let err: Error = Error::Invalid;
+    assert_eq!(err.clone(), Error::Invalid);
+    assert!(err.source().is_none());
+    assert!(Error::<Infallible>::Unsupported.source().is_none());
+    assert!(Error::<Infallible>::LimitExceeded.source().is_none());
+
+    // 2. std::error::Error::source() forwards Error::Reader(io_err) and Error::Stopped(reason).
+    let io_err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+    let reader_err: Error<std::io::Error> = Error::Reader(io_err);
+    let src = reader_err.source().expect("Reader must expose source()");
+    assert!(src.to_string().contains("pipe closed"));
+
+    let stop_err: Error = Error::Stopped(StopReason::TimedOut);
+    let stop_src = stop_err.source().expect("Stopped must expose source()");
+    assert_eq!(stop_src.to_string(), "operation timed out");
+
+    // 3. Terminal error latching: once next_row() returns an error, subsequent
+    //    calls never emit corrupt rows and preserve last committed row state.
+    let g4_2rows = encode_g4_rows(&[vec![Color::White; 4], vec![Color::Black; 4]], 4, true);
+
+    // 3a. LimitExceeded latches as LimitExceeded.
+    let opts =
+        DecodeOptions::new(EncodingMode::Group4, 4).with_limits(Some(Limits::new(Some(4), None)));
+    let mut dec = Decoder::from_slice(&g4_2rows, opts).unwrap();
+    assert_eq!(dec.next_row().unwrap().unwrap().index(), 0);
+    assert_eq!(dec.next_row().unwrap_err(), Error::LimitExceeded);
+    assert_eq!(dec.next_row().unwrap_err(), Error::LimitExceeded);
+    assert_eq!(dec.lines_decoded(), 1);
+
+    // 3b. Unsupported latches as Unsupported.
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Extension).unwrap()).unwrap();
+    w.write(Bits { data: 0, len: 3 }).unwrap();
+    let ext = w.finish();
+    let mut dec = Decoder::from_slice(&ext, DecodeOptions::new(EncodingMode::Group4, 8)).unwrap();
+    assert_eq!(dec.next_row().unwrap_err(), Error::Unsupported);
+    assert_eq!(dec.next_row().unwrap_err(), Error::Unsupported);
+
+    // 3c. Mid-row Reader error latches as terminal (never yields bogus row on retry).
+    let g4 = read_hex_fixture("go/bw-gopher-g4.raw.hex");
+    let pulled = Rc::new(Cell::new(0));
+    let mut dec = Decoder::new(
+        CountingIter::with_error_at(&g4, Rc::clone(&pulled), 10, 88),
+        DecodeOptions::new(EncodingMode::Group4, 153),
+    )
+    .unwrap();
+    let mut hit_reader_err = false;
+    while let Some(res) = match dec.next_row() {
+        Ok(Some(_)) => Some(Ok(())),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    } {
+        if let Err(e) = res {
+            assert_eq!(e, Error::Reader(IoErr(88)));
+            hit_reader_err = true;
+            break;
+        }
+    }
+    assert!(hit_reader_err);
+    let lines_at_err = dec.lines_decoded();
+    let last_row = dec.transitions().to_vec();
+    assert_eq!(dec.next_row().unwrap_err(), Error::Invalid);
+    assert_eq!(dec.lines_decoded(), lines_at_err);
+    assert_eq!(dec.transitions(), last_row.as_slice());
 }
 
 #[test]
@@ -1461,9 +1737,9 @@ fn byte_budget_truncation_is_reported_as_limit_exceeded_not_invalid() {
         let Ok(data) = fs::read(&path) else { continue };
         // Every cut inside the final byte and the seven before it.
         for cut in data.len().saturating_sub(8)..=data.len() {
-            let mut opts = DecodeOptions::new(EncodingMode::Group4, columns, None);
-            opts.allow_eof = true;
-            opts.limits = Some(Limits::new(None, Some(cut)));
+            let opts = DecodeOptions::new(EncodingMode::Group4, columns)
+                .with_allow_eof(true)
+                .with_limits(Some(Limits::new(None, Some(cut))));
             let mut rows = 0usize;
             match decode(data.iter().copied(), opts, |_| rows += 1) {
                 Ok(_) | Err(Error::LimitExceeded) => {}

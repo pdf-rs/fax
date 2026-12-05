@@ -151,16 +151,12 @@ fn run_codes_at_exact_input_end_require_every_bit() {
 
 fn unified_matches_rows(rows: &[Vec<Color>], width: u32) -> bool {
     let data = encode_without_eofb(rows, width);
-    let mut opts = fax::unified::DecodeOptions::new(
-        fax::unified::EncodingMode::Group4,
-        width,
-        Some(rows.len() as u32),
-    );
-    opts.end_of_block = false;
-    opts.limits = Some(fax::unified::Limits::new(
-        Some(u64::from(width) * rows.len() as u64),
-        Some(data.len()),
-    ));
+    let opts = fax::unified::DecodeOptions::new(fax::unified::EncodingMode::Group4, width)
+        .with_height(rows.len() as u32)
+        .with_limits(Some(fax::unified::Limits::new(
+            Some(u64::from(width) * rows.len() as u64),
+            Some(data.len()),
+        )));
     let mut decoded = Vec::new();
     let res = fax::unified::decode(data.iter().copied(), opts, |line| {
         assert!(
@@ -183,10 +179,9 @@ fn unified_g4_without_eofb_decodes_last_row() {
         if !unified_matches_rows(&img, width) {
             failures.push(seed);
         }
-        // Marker-terminated mode (end_of_block = true) must reject strips without EOFB.
+        // Marker-terminated mode (Termination::Marker) must reject strips without EOFB.
         let data = encode_without_eofb(&img, width);
-        let strict =
-            fax::unified::DecodeOptions::new(fax::unified::EncodingMode::Group4, width, Some(3));
+        let strict = fax::unified::DecodeOptions::new(fax::unified::EncodingMode::Group4, width);
         assert!(
             matches!(
                 fax::unified::decode(data.iter().copied(), strict, |_| {}),

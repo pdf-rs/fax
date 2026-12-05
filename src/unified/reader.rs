@@ -15,7 +15,8 @@ use super::{Error, StopCheck};
 /// scanlines or damaged-row resync scans.
 const STOP_CHECK_BYTE_MASK: u64 = 4095;
 
-/// In-memory byte slice source backing [`super::Decoder::from_slice`].
+/// Opaque in-memory byte slice source backing [`super::Decoder::from_slice`]
+/// (aliased as [`super::SliceDecoder`]).
 ///
 /// Enables 64-bit bulk refills (`u64::from_be_bytes` / `u64::from_le_bytes`)
 /// with zero `unsafe` code while preserving exact [`super::Decoder::bytes_used`],
@@ -33,10 +34,11 @@ impl<'a> SliceInput<'a> {
     }
 }
 
-/// Sealed input byte source abstraction so [`super::Decoder`] supports both
-/// arbitrary fallible byte iterators (`R: Iterator<Item = Result<u8, E>>`) and
-/// zero-overhead bulk-refill slices (`SliceInput<'a>`) with no breaking API
-/// changes and zero `unsafe` code.
+/// Sealed input byte source implemented for all fallible byte iterators
+/// (`Iterator<Item = Result<u8, E>>`) and [`SliceInput`].
+///
+/// Callers do not implement this trait directly; construct a [`super::Decoder`]
+/// via [`super::Decoder::from_slice`] or [`super::Decoder::new`].
 pub trait ByteSource: sealed::Sealed {
     /// Reader error type (`Infallible` for [`SliceInput`]).
     type Error;

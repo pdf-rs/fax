@@ -270,25 +270,52 @@ fn decode_1d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
     }
 }
 
-/// Decode a single 2D (T.6 / T.4 MR) scanline into canonical `u32` transitions.
+/// Decode a single 2D (T.6 / T.4 MR) scanline into internal run-based transitions.
+///
+/// Sets `*has_zero_run = true` if the row contains a tolerated zero-length run
+/// pair (`[x, x]`) emitted by legacy encoders (such as AccuSoft ImageGear /
+/// `libtiff`'s `testfax4.tiff`), so the caller can expose strictly canonical
+/// public transitions while retaining the raw transitions for next-row
+/// `libtiff` run-based reference-line parity.
 pub(super) fn decode_2d_line<R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     reference: &[u32],
+    ref_has_zero_run: bool,
     current: &mut Vec<u32>,
+    has_zero_run: &mut bool,
     width: u32,
     stop: &StopCheck,
 ) -> Result<(), Error<R::Error>> {
+    *has_zero_run = false;
     if reader.track_trailing_zeros {
-        decode_2d_line_inner::<true, R>(reader, reference, current, width, stop)
+        decode_2d_line_inner::<true, R>(
+            reader,
+            reference,
+            ref_has_zero_run,
+            current,
+            has_zero_run,
+            width,
+            stop,
+        )
     } else {
-        decode_2d_line_inner::<false, R>(reader, reference, current, width, stop)
+        decode_2d_line_inner::<false, R>(
+            reader,
+            reference,
+            ref_has_zero_run,
+            current,
+            has_zero_run,
+            width,
+            stop,
+        )
     }
 }
 
 fn decode_2d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     reference: &[u32],
+    ref_has_zero_run: bool,
     current: &mut Vec<u32>,
+    has_zero_run: &mut bool,
     width: u32,
     stop: &StopCheck,
 ) -> Result<(), Error<R::Error>> {
@@ -362,9 +389,15 @@ fn decode_2d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
         // Fast path: V(0) (MSB = 1), including batched consecutive V(0) runs.
         if (buf as i64) < 0 {
             let b1_idx = find_b1_idx(reference, &mut ref_idx, a0, color_is_black, start_of_row);
+            // If the reference line contains an internal zero-length `[x, x]`
+            // pair, step one V(0) at a time so `find_b1_idx` skips duplicate
+            // coordinates identically to `libtiff`'s run-based reference scan.
+            let ones = if ref_has_zero_run {
+                1
+            } else {
+                (!buf).leading_zeros().min(u32::from(valid)) as usize
+            };
             start_of_row = false;
-
-            let ones = (!buf).leading_zeros().min(u32::from(valid)) as usize;
             let rem = ref_len.saturating_sub(b1_idx);
 
             if ones > rem {
@@ -422,6 +455,23 @@ fn decode_2d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
             };
             let a1 = match b1.checked_add_signed(delta) {
                 Some(a1) if (start_of_row || a1 > a0) && a1 <= width => a1,
+                Some(a1) if a1 == a0 && a1 < width => {
+                    if current.last() == Some(&a1) {
+                        // Zero-length vertical color flip (e.g., AccuSoft ImageGear
+                        // `V(-1)` at `a0 = width - 1`, `b1 = width`): allow at most
+                        // one duplicate `[x, x]` pair per coordinate so row length
+                        // stays strictly bounded by `2 * width`.
+                        if current.len() >= 2 && current[current.len() - 2] == a1 {
+                            finish!(Err(Error::Invalid));
+                        }
+                        *has_zero_run = true;
+                    }
+                    // Otherwise `a0` was positioned by Pass without emitting a
+                    // transition at `a0` (`current` is empty or `current.last() < a1`),
+                    // so `a1` is an ordinary monotonic visible transition (matching
+                    // `libtiff` and Go `x/image/ccitt`).
+                    a1
+                }
                 _ => finish!(Err(Error::Invalid)),
             };
             start_of_row = false;
@@ -461,9 +511,25 @@ fn decode_2d_line_inner<const TRACK_TZ: bool, R: ByteSource>(
                 Some(v) => v,
                 None => finish!(Err(Error::Invalid)),
             };
-            let non_monotonic_a1 = current.last().is_some_and(|&prev| a1 <= prev);
-            if non_monotonic_a1 || a2 > width || (a2 < width && a1a2 == 0) {
+            // Accept at most one zero-length run pair per coordinate:
+            // - Leading `H(white=0, black=0)` at `start_of_row` (`[0, 0]`)
+            // - `H(0, n)` with `n > 0` right after a transition at `a0`
+            //   (e.g., `V(0) -> 0` followed by `H(0, n)`, storing `[0, 0, n]`).
+            // Public transitions collapse duplicate `[x, x]` pairs to stay
+            // strictly canonical, while the internal reference line retains
+            // them for next-row `libtiff` run-based reference-line parity.
+            let leading_zero_pair = start_of_row && a0a1 == 0 && a1a2 == 0;
+            let zero_a1_flip = !start_of_row
+                && a0a1 == 0
+                && a1a2 > 0
+                && current.last() == Some(&a1)
+                && (current.len() < 2 || current[current.len() - 2] != a1);
+            let non_monotonic_a1 = current.last().is_some_and(|&prev| a1 <= prev) && !zero_a1_flip;
+            if non_monotonic_a1 || a2 > width || (a2 < width && a1a2 == 0 && !leading_zero_pair) {
                 finish!(Err(Error::Invalid));
+            }
+            if leading_zero_pair || zero_a1_flip {
+                *has_zero_run = true;
             }
             if a1 < width {
                 current.push(a1);
