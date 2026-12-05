@@ -1,3 +1,7 @@
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem;
+
 use crate::{
     maps::{black, mode, white, Mode, EDFB_HALF},
     BitWriter, Color, Transitions,
@@ -144,7 +148,7 @@ impl<W: BitWriter> Encoder<W> {
             }
         }
 
-        std::mem::swap(&mut self.reference, &mut self.current);
+        mem::swap(&mut self.reference, &mut self.current);
         debug!("next line");
         Ok(())
     }

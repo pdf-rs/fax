@@ -135,7 +135,10 @@ mod stop;
 
 pub use stop::{StopCheck, StopReason};
 
-use std::convert::Infallible;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::mem;
 
 use crate::decoder::{
     colored_strict, decode_2d_line, DecodeError, DecodeStatus, Line2dStatus, RunDecode,
@@ -199,8 +202,8 @@ impl<E> From<DecodeError<E>> for Error<E> {
     }
 }
 
-impl<E> std::fmt::Display for Error<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E> fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Reader(_) => write!(f, "reader error"),
             Error::Invalid => write!(f, "invalid data"),
@@ -211,6 +214,7 @@ impl<E> std::fmt::Display for Error<E> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<E: std::error::Error> std::error::Error for Error<E> {}
 
 /// Coding mode for CCITT fax decoding.
@@ -790,7 +794,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
 
         match decode_result {
             Ok(()) => {
-                std::mem::swap(&mut self.reference, &mut self.current);
+                mem::swap(&mut self.reference, &mut self.current);
                 self.current.clear();
                 self.prev_row_damaged = false;
                 self.lines_decoded += 1;

@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 #[derive(Copy, Clone)]
 enum Value {
     Short(u16),
