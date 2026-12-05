@@ -1444,3 +1444,34 @@ fn from_slice_checked_mode_honors_exact_stop_and_budget_with_bulk_refill() {
     ));
     assert_eq!(dec.bytes_consumed(), 4096);
 }
+
+#[test]
+fn byte_budget_truncation_is_reported_as_limit_exceeded_not_invalid() {
+    use std::fs;
+    use std::path::Path;
+
+    // Real G4 streams whose rows all decode before the cut, so the bytes that
+    // the budget removes are the EOFB tail. The buffered remainder is then all
+    // zero bits, which used to be decoded as a row and reported as `Invalid`.
+    // A byte sitting past `max_input_bytes` means truncation, not damage:
+    // `LimitExceeded` is what a caller retries with more input.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-files/files");
+    for (name, columns) in [("65.fax", 1840u32), ("44.fax", 1984)] {
+        let path = dir.join(name);
+        let Ok(data) = fs::read(&path) else { continue };
+        // Every cut inside the final byte and the seven before it.
+        for cut in data.len().saturating_sub(8)..=data.len() {
+            let mut opts = DecodeOptions::new(EncodingMode::Group4, columns, None);
+            opts.allow_eof = true;
+            opts.limits = Some(Limits::new(None, Some(cut)));
+            let mut rows = 0usize;
+            match decode(data.iter().copied(), opts, |_| rows += 1) {
+                Ok(_) | Err(Error::LimitExceeded) => {}
+                Err(other) => panic!(
+                    "{name} cut to {cut} of {} bytes: {other:?} after {rows} rows",
+                    data.len()
+                ),
+            }
+        }
+    }
+}
