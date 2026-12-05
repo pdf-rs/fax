@@ -20,5 +20,6 @@ enough = { version = "0.4", optional = true }
 fax_derive = { version = "0.2.1", path = "derive", optional=true }
 
 [dev-dependencies]
+almost-enough = "0.4"
 tiff = { version = "0.11.3" }
 sha2 = { version = "0.11.0" }

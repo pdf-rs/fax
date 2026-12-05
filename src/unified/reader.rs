@@ -3,7 +3,7 @@
 use crate::decoder::DecodeError;
 use crate::BitReader;
 
-use super::{Error, NoStop, StopCheck};
+use super::{check_stop, Error, StopArg, NO_STOP};
 
 /// Check cooperative cancellation every 4,096 bytes pulled from the input
 /// iterator (~0.1–0.5 ms of CCITT decoding), keeping inner-loop overhead
@@ -45,7 +45,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
             budget_blocked: false,
         };
         if prefill {
-            reader.fill_to(16, &NoStop)?;
+            reader.fill_to(16, NO_STOP)?;
         }
         Ok(reader)
     }
@@ -54,7 +54,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
         self.valid
     }
 
-    pub(super) fn fill_to(&mut self, min_bits: u8, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    pub(super) fn fill_to(&mut self, min_bits: u8, stop: StopArg<'_>) -> Result<(), Error<E>> {
         while self.valid < min_bits && !self.eof && !self.budget_blocked {
             if self.max_bytes.is_some_and(|max| self.bytes_read >= max) {
                 self.budget_blocked = true;
@@ -71,7 +71,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
                     self.valid += 8;
                     self.bytes_read += 1;
                     if (self.bytes_read & STOP_CHECK_BYTE_MASK) == 0 {
-                        stop.check()?;
+                        check_stop(stop)?;
                     }
                 }
                 Some(Err(e)) => return Err(Error::Reader(e)),
@@ -111,7 +111,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     pub(super) fn peek_u32(
         &mut self,
         bits: u8,
-        stop: &impl StopCheck,
+        stop: StopArg<'_>,
     ) -> Result<Option<u32>, Error<E>> {
         debug_assert!(bits <= 32);
         self.fill_to(bits, stop)?;
@@ -153,16 +153,12 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
         self.valid = self.valid.saturating_sub(bits);
     }
 
-    pub(super) fn consume_checked(
-        &mut self,
-        bits: u8,
-        stop: &impl StopCheck,
-    ) -> Result<(), Error<E>> {
+    pub(super) fn consume_checked(&mut self, bits: u8, stop: StopArg<'_>) -> Result<(), Error<E>> {
         self.consume_no_fill(bits);
         self.fill_to(16, stop)
     }
 
-    pub(super) fn align_to_byte(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    pub(super) fn align_to_byte(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         let n = self.bits_to_byte_boundary();
         if n > 0 {
             self.consume_checked(n, stop)?;
@@ -217,7 +213,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
 
     /// True when the underlying iterator has genuinely reached EOF and no `1`
     /// bits remain in the buffered tail (including multi-byte zero tails).
-    pub(super) fn at_clean_eof(&mut self, stop: &impl StopCheck) -> Result<bool, Error<E>> {
+    pub(super) fn at_clean_eof(&mut self, stop: StopArg<'_>) -> Result<bool, Error<E>> {
         if !self.buffered_bits_all_zero() {
             return Ok(false);
         }
@@ -245,7 +241,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
                     self.valid += 8;
                     self.bytes_read += 1;
                     if (self.bytes_read & STOP_CHECK_BYTE_MASK) == 0 {
-                        stop.check()?;
+                        check_stop(stop)?;
                     }
                 }
                 Some(Err(e)) => return Err(Error::Reader(e)),
@@ -282,20 +278,20 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     }
 
     /// Skip zero fill bits and consume an EOL marker (`>= 11` zero bits followed by `1`).
-    pub(super) fn skip_to_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    pub(super) fn skip_to_eol(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         self.skip_to_eol_inner(true, stop)
     }
 
     /// Like [`UnifiedReader::skip_to_eol`], but does not prefetch past the
     /// terminating `1` bit (used for the final EOL of an RTC).
-    pub(super) fn skip_to_eol_no_fill(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    pub(super) fn skip_to_eol_no_fill(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         self.skip_to_eol_inner(false, stop)
     }
 
     fn skip_to_eol_inner(
         &mut self,
         fill_after_end: bool,
-        stop: &impl StopCheck,
+        stop: StopArg<'_>,
     ) -> Result<(), Error<E>> {
         let mut zeros: u64 = 0;
         loop {
@@ -333,7 +329,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
     /// Seeds the zero counter from `self.trailing_zeros` so a corrupted row
     /// that consumed leading zeros of its terminating EOL never skips past
     /// that EOL into the following valid row.
-    pub(super) fn resync_to_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    pub(super) fn resync_to_eol(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         let mut zeros: u64 = self.trailing_zeros;
         loop {
             match self.peek(1) {
@@ -357,14 +353,14 @@ impl<E, R: Iterator<Item = Result<u8, E>>> UnifiedReader<R> {
 /// Stack-local `BitReader` adapter that captures reader I/O and cancellation
 /// errors that would otherwise be converted to `None` by `maps::Entry::find`'s
 /// `.ok()?`.
-pub(super) struct ErrorCapturingReader<'a, R, E, S> {
+pub(super) struct ErrorCapturingReader<'a, R, E> {
     reader: &'a mut UnifiedReader<R>,
-    stop: &'a S,
+    stop: StopArg<'a>,
     captured_error: Option<Error<E>>,
 }
 
-impl<'a, E, R: Iterator<Item = Result<u8, E>>, S: StopCheck> ErrorCapturingReader<'a, R, E, S> {
-    pub(super) fn new(reader: &'a mut UnifiedReader<R>, stop: &'a S) -> Self {
+impl<'a, E, R: Iterator<Item = Result<u8, E>>> ErrorCapturingReader<'a, R, E> {
+    pub(super) fn new(reader: &'a mut UnifiedReader<R>, stop: StopArg<'a>) -> Self {
         ErrorCapturingReader {
             reader,
             stop,
@@ -391,9 +387,7 @@ impl<'a, E, R: Iterator<Item = Result<u8, E>>, S: StopCheck> ErrorCapturingReade
     }
 }
 
-impl<'a, E, R: Iterator<Item = Result<u8, E>>, S: StopCheck> BitReader
-    for ErrorCapturingReader<'a, R, E, S>
-{
+impl<'a, E, R: Iterator<Item = Result<u8, E>>> BitReader for ErrorCapturingReader<'a, R, E> {
     type Error = ();
 
     fn peek(&self, bits: u8) -> Option<u16> {

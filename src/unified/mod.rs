@@ -139,30 +139,27 @@ use crate::Color;
 use reader::{ErrorCapturingReader, UnifiedReader};
 use rtc::{is_direct_g3_rtc, probe_and_consume_rtc, PrepareOutcome, EOFB};
 
-/// Internal zero-cost cancellation hook (compiled out when `S = NoStop` or
-/// when `enough` is disabled).
-pub(super) trait StopCheck {
-    fn check<E>(&self) -> Result<(), Error<E>>;
-}
+#[cfg(feature = "enough")]
+pub(super) type StopArg<'a> = Option<&'a dyn enough::Stop>;
 
-pub(super) struct NoStop;
-
-impl StopCheck for NoStop {
-    #[inline(always)]
-    fn check<E>(&self) -> Result<(), Error<E>> {
-        Ok(())
-    }
-}
+#[cfg(not(feature = "enough"))]
+pub(super) type StopArg<'a> = ();
 
 #[cfg(feature = "enough")]
-struct EnoughStop<'a, S: enough::Stop>(&'a S);
+pub(super) const NO_STOP: StopArg<'static> = None;
 
-#[cfg(feature = "enough")]
-impl<S: enough::Stop> StopCheck for EnoughStop<'_, S> {
-    #[inline(always)]
-    fn check<E>(&self) -> Result<(), Error<E>> {
-        self.0.check().map_err(Error::Stopped)
+#[cfg(not(feature = "enough"))]
+pub(super) const NO_STOP: StopArg<'static> = ();
+
+#[inline]
+pub(super) fn check_stop<E>(stop: StopArg<'_>) -> Result<(), Error<E>> {
+    #[cfg(feature = "enough")]
+    if let Some(s) = stop {
+        s.check().map_err(Error::Stopped)?;
     }
+    #[cfg(not(feature = "enough"))]
+    let _ = stop;
+    Ok(())
 }
 
 /// Error type for the unified decoder.
@@ -532,7 +529,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// - `Ok(DecodeStatus::End)` means no new row was produced (EOFB/RTC
     ///   reached, row limit satisfied, or clean EOF with `allow_eof = true`).
     pub fn advance(&mut self) -> Result<DecodeStatus, Error<E>> {
-        self.advance_inner(&NoStop)
+        self.advance_inner(NO_STOP)
     }
 
     /// Decode the next line with cooperative cancellation (`enough` feature).
@@ -543,14 +540,14 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// If `stop` triggers, returns [`Error::Stopped`] and latches the decoder
     /// in a terminal stopped state (subsequent calls to `advance` or
     /// `advance_with_stop` return the same [`Error::Stopped`]; create a new
-    /// [`Decoder`] to retry). [`Decoder::transitions`] and counters remain
-    /// intact at the last committed row.
+    /// [`Decoder`] to retry). [`Decoder::transitions`], [`Decoder::lines_decoded`],
+    /// and [`Decoder::damaged_rows`] remain intact at the last committed row.
     #[cfg(feature = "enough")]
     pub fn advance_with_stop(&mut self, stop: impl enough::Stop) -> Result<DecodeStatus, Error<E>> {
-        self.advance_inner(&EnoughStop(&stop))
+        self.advance_inner(Some(&stop))
     }
 
-    fn advance_inner(&mut self, stop: &impl StopCheck) -> Result<DecodeStatus, Error<E>> {
+    fn advance_inner(&mut self, stop: StopArg<'_>) -> Result<DecodeStatus, Error<E>> {
         #[cfg(feature = "enough")]
         if let Some(reason) = self.stopped {
             return Err(Error::Stopped(reason));
@@ -563,11 +560,11 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         result
     }
 
-    fn advance_row_inner(&mut self, stop: &impl StopCheck) -> Result<DecodeStatus, Error<E>> {
+    fn advance_row_inner(&mut self, stop: StopArg<'_>) -> Result<DecodeStatus, Error<E>> {
         if self.finished {
             return Ok(DecodeStatus::End);
         }
-        stop.check()?;
+        check_stop(stop)?;
 
         // In height-delimited mode (`end_of_block = false`), `rows` caps decoding.
         // In marker-terminated mode (`end_of_block = true`), the EOB marker
@@ -702,7 +699,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
 
     /// Check that an EOL (with optional fill/pad bits) or clean EOF follows a
     /// completed EOL-framed row before committing it under recovery mode.
-    fn verify_post_row_eol(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    fn verify_post_row_eol(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         if self.reader.is_eol_ahead() {
             return Ok(());
         }
@@ -721,7 +718,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     }
 
     /// Consume pre-row alignment/EOL framing and detect EOB markers or clean EOF.
-    fn prepare_row(&mut self, stop: &impl StopCheck) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_row(&mut self, stop: StopArg<'_>) -> Result<PrepareOutcome, Error<E>> {
         match self.options.encoding {
             EncodingMode::Group4 => self.prepare_g4_row(stop),
             EncodingMode::Group3_1D => self.prepare_g3_row(false, stop),
@@ -729,7 +726,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
     }
 
-    fn prepare_g4_row(&mut self, stop: &impl StopCheck) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_g4_row(&mut self, stop: StopArg<'_>) -> Result<PrepareOutcome, Error<E>> {
         if self.options.allow_eof && self.reader.at_clean_eof(stop)? {
             return Ok(PrepareOutcome::EndOfBlock);
         }
@@ -798,7 +795,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     fn prepare_g3_row(
         &mut self,
         is_2d: bool,
-        stop: &impl StopCheck,
+        stop: StopArg<'_>,
     ) -> Result<PrepareOutcome, Error<E>> {
         let consumed_eol = if self.eol_already_consumed {
             self.eol_already_consumed = false;
@@ -849,7 +846,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         Ok(PrepareOutcome::Ready)
     }
 
-    fn decode_g3_2d_row(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    fn decode_g3_2d_row(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         let tag = match self.reader.peek(1) {
             Some(t) => t,
             None => return Err(self.reader.missing_bits_error()),
@@ -868,7 +865,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
     }
 
-    fn decode_2d_row(&mut self, stop: &impl StopCheck) -> Result<(), Error<E>> {
+    fn decode_2d_row(&mut self, stop: StopArg<'_>) -> Result<(), Error<E>> {
         let mut cap = ErrorCapturingReader::new(&mut self.reader, stop);
         let status = decode_2d_line(
             &mut cap,
@@ -1072,7 +1069,7 @@ fn decode_1d_line<E, R: Iterator<Item = Result<u8, E>>>(
     reader: &mut UnifiedReader<R>,
     current: &mut Vec<u32>,
     width: u32,
-    stop: &impl StopCheck,
+    stop: StopArg<'_>,
 ) -> Result<(), Error<E>> {
     let mut a0: u32 = 0;
     let mut color = Color::White;
