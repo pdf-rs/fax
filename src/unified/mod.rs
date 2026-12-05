@@ -175,6 +175,7 @@ impl<E> Error<E> {
             Error::Invalid => Error::Invalid,
             Error::Unsupported => Error::Unsupported,
             Error::LimitExceeded => Error::LimitExceeded,
+            Error::Stopped(reason) => Error::Stopped(reason),
         }
     }
 }
@@ -451,7 +452,7 @@ impl DecodeOptions {
     /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`
     /// (TIFF 6.0 / `libtiff` convention: CCITT white = `0` bit, black = `1` bit,
     /// matching `PhotometricInterpretation = 0` / `WhiteIsZero`), and default
-    /// [`Limits`].
+    /// [`Limits`] (`stop = [`StopCheck::none()`]`).
     pub fn tiff_rle(columns: u32, rows: u32) -> Self {
         DecodeOptions {
             columns,
@@ -465,6 +466,7 @@ impl DecodeOptions {
             damaged_rows_before_error: 0,
             msb_first: true,
             limits: Some(Limits::default()),
+            stop: StopCheck::none(),
         }
     }
 
@@ -491,7 +493,7 @@ impl DecodeOptions {
     /// `allow_eof = false`, `msb_first = true` (`FillOrder = 1`; set `false`
     /// for `FillOrder = 2`), `black_is_1 = true` (TIFF 6.0 / `libtiff`
     /// convention: CCITT white = `0` bit, black = `1` bit), and default
-    /// [`Limits`].
+    /// [`Limits`] (`stop = [`StopCheck::none()`]`).
     ///
     /// # Errors
     /// Returns [`Error::Unsupported`] if `t4_options` bit 1 (`0x2`, uncompressed
@@ -523,6 +525,7 @@ impl DecodeOptions {
             damaged_rows_before_error: 0,
             msb_first: true,
             limits: Some(Limits::default()),
+            stop: StopCheck::none(),
         })
     }
 
@@ -540,7 +543,7 @@ impl DecodeOptions {
     /// `end_of_block = false`, `allow_eof = false`, `msb_first = true`
     /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`
     /// (TIFF 6.0 / `libtiff` convention: CCITT white = `0` bit, black = `1` bit),
-    /// and default [`Limits`].
+    /// and default [`Limits`] (`stop = [`StopCheck::none()`]`).
     ///
     /// If the TIFF IFD sets `T6Options` (tag 293) bit 1 (`0x2`, uncompressed
     /// mode), reject it at the container layer; any uncompressed escape code in
@@ -558,6 +561,7 @@ impl DecodeOptions {
             damaged_rows_before_error: 0,
             msb_first: true,
             limits: Some(Limits::default()),
+            stop: StopCheck::none(),
         }
     }
 }
