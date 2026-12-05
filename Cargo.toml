@@ -30,3 +30,8 @@ required-features = ["std"]
 [[example]]
 name = "validate"
 required-features = ["std"]
+
+[[bench]]
+name = "unified_corpus"
+harness = false
+required-features = ["std"]
