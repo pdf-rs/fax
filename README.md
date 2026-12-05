@@ -8,7 +8,8 @@
 
 Pure-Rust CCITT Group 3 and Group 4 bi-level (1-bit black-and-white) image
 decoder and Group 4 encoder for PDF (`CCITTFaxDecode`), TIFF, and raw fax
-streams. `#![deny(unsafe_code)]`, zero required runtime dependencies.
+streams. `#![deny(unsafe_code)]`, `no_std` + `alloc` compatible, zero required
+runtime dependencies.
 
 ## Quick Start
 
@@ -196,6 +197,13 @@ marker (6 consecutive EOLs); **EOD** = end-of-data byte boundary.
 - **No synthetic trailing row padding in `fax::unified`:** Early end-of-block (EOFB/RTC) markers stop at the decoded rows (only legacy `fax::decoder::decode_g4` pads missing rows with white).
 - **Group 3 encoding:** Not implemented (Group 4 encoding only).
 - **Container framing:** TIFF `Orientation`, `PhotometricInterpretation` inversion, multi-strip/tile assembly, and PDF filter chains or `/Decode` arrays are handled by the container caller.
+
+## Cargo Features
+
+- **`std`** *(default)*: Enables `std::error::Error` implementations and debug
+  printing helpers on `ByteReader`. Disable with `default-features = false` for
+  `no_std` + `alloc` targets.
+- **`debug`** *(optional, implies `std`)*: Enables verbose debug logging.
 
 ## Community
 

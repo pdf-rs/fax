@@ -11,7 +11,9 @@ repository = "https://github.com/pdf-rs/fax"
 exclude = ["T-REC-T.6-198811-I!!PDF-E.pdf", ".vscode/*", ".gitignore", "test-files"]
 
 [features]
-debug = []
+default = ["std"]
+std = []
+debug = ["std"]
 generate_bitmaps = ["dep:fax_derive"]
 
 [dependencies]
@@ -20,3 +22,11 @@ fax_derive = { version = "0.2.1", path = "derive", optional=true }
 [dev-dependencies]
 tiff = { version = "0.11.3" }
 sha2 = { version = "0.11.0" }
+
+[[test]]
+name = "check"
+required-features = ["std"]
+
+[[example]]
+name = "validate"
+required-features = ["std"]

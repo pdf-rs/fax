@@ -71,17 +71,20 @@
 //! assert_eq!(packed, [0x00]); // all-black row under PDF BlackIs1=false (0 = black)
 //! ```
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]
-use std::convert::Infallible;
-use std::fmt;
-use std::io::{self, Read};
-use std::iter::Map;
-use std::ops::Not;
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::ops::Not;
 
 #[cfg(feature = "debug")]
 macro_rules! debug {
     ($($arg:expr),*) => (
-        println!($($arg),*)
+        std::println!($($arg),*)
     )
 }
 #[cfg(not(feature = "debug"))]
@@ -226,20 +229,22 @@ impl<E, R: Iterator<Item = Result<u8, E>>> ByteReader<R> {
     /// Print the remaining data
     ///
     /// Note: For debug purposes only, not part of the API.
+    #[cfg(feature = "std")]
     pub fn print_remaining(&mut self) {
-        println!(
+        std::println!(
             "partial: {:0w$b}, valid: {}",
             self.partial & ((1 << self.valid) - 1),
             self.valid,
             w = self.valid as usize
         );
         while let Some(Ok(b)) = self.read.next() {
-            print!("{:08b} ", b);
+            std::print!("{:08b} ", b);
         }
-        println!();
+        std::println!();
     }
+    #[cfg(feature = "std")]
     pub fn print_peek(&self) {
-        println!(
+        std::println!(
             "partial: {:0w$b}, valid: {}",
             self.partial & ((1 << self.valid) - 1),
             self.valid,
@@ -314,6 +319,7 @@ fn test_consume_more_than_valid_saturates() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// Build a Group 3 bitstream from a sequence of bits.
     fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {

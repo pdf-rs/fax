@@ -1,5 +1,9 @@
-use std::convert::Infallible;
-use std::io::{self, Bytes, Read};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::iter::repeat;
+use core::mem;
 
 use crate::maps::{black, mode, white, Mode, EDFB_HALF, EOL};
 use crate::{BitReader, ByteReader, Color, Transitions};
@@ -74,7 +78,6 @@ fn colored(current: Color, reader: &mut impl BitReader) -> Option<u32> {
 /// The width of the line/image has to be given in `width`.
 /// The iterator will produce exactly that many items.
 pub fn pels(line: &[u32], width: u32) -> impl Iterator<Item = Color> + '_ {
-    use std::iter::repeat;
     let mut color = Color::White;
     let mut last = 0;
     let pad_color = if line.len() & 1 == 1 { !color } else { color };
@@ -122,7 +125,7 @@ pub struct Group3Decoder<R> {
     reader: ByteReader<R>,
     current: Vec<u32>,
 }
-impl<E: std::fmt::Debug, R: Iterator<Item = Result<u8, E>>> Group3Decoder<R> {
+impl<E: fmt::Debug, R: Iterator<Item = Result<u8, E>>> Group3Decoder<R> {
     pub fn new(reader: R) -> Result<Self, DecodeError<E>> {
         let mut reader = ByteReader::new(reader).map_err(DecodeError::Reader)?;
         // Skip any fill bits (zeros) then consume the initial EOL marker.
@@ -190,7 +193,7 @@ fn is_eol_ahead<E, R: Iterator<Item = Result<u8, E>>>(reader: &ByteReader<R>) ->
 
 /// Skip zero fill bits and consume the EOL marker (000000000001).
 /// Returns Err if no valid EOL is found.
-fn skip_to_eol<E: std::fmt::Debug, R: Iterator<Item = Result<u8, E>>>(
+fn skip_to_eol<E: fmt::Debug, R: Iterator<Item = Result<u8, E>>>(
     reader: &mut ByteReader<R>,
 ) -> Result<(), DecodeError<E>> {
     // Skip zero fill bits (used for byte alignment in Group3Options bit 2).
@@ -256,11 +259,12 @@ pub enum DecodeError<E> {
     Invalid,
     Unsupported,
 }
-impl<E> std::fmt::Display for DecodeError<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E> fmt::Display for DecodeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Decode Error")
     }
 }
+#[cfg(feature = "std")]
 impl<E: std::error::Error> std::error::Error for DecodeError<E> {}
 
 pub(crate) enum Line2dStatus {
@@ -429,7 +433,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Group4Decoder<R> {
             Line2dStatus::CodeUnavailable => return Err(DecodeError::Invalid),
         }
 
-        std::mem::swap(&mut self.reference, &mut self.current);
+        mem::swap(&mut self.reference, &mut self.current);
         self.current.clear();
 
         Ok(DecodeStatus::Incomplete)
