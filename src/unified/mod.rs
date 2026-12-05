@@ -296,10 +296,14 @@ pub struct DecodeOptions {
     pub encoding: EncodingMode,
     /// Enable byte alignment for encoded lines.
     ///
-    /// Covers both pre-line byte padding (PDF `EncodedByteAlign`, TIFF
-    /// Compression 2 / CCITT RLE) and TIFF `T4Options` bit 2 (`FILLBITS`) /
-    /// TIFF-F (RFC 3949), where zero-padding precedes each EOL so the EOL ends
-    /// on a byte boundary.
+    /// Accepts both byte-alignment conventions when `end_of_line` is `true`:
+    /// ITU-T T.4 / TIFF `T4Options` bit 2 (`FILLBITS`), where zero fill bits
+    /// precede each EOL so the EOL *ends* on a byte boundary (and RFC 3949
+    /// TIFF-F where `EOL + tag` ends on a byte boundary), and PDF
+    /// `EncodedByteAlign` / Ghostscript style, where zero padding precedes each
+    /// EOL so the EOL *starts* on a byte boundary. When `end_of_line` is
+    /// `false`, aligns to a byte boundary before each encoded row (PDF
+    /// `EncodedByteAlign`, TIFF Compression 2 / CCITT RLE).
     /// A Group 4 EOFB (or Group 3 RTC with `end_of_line = false`) may follow
     /// the last row directly or start on the next byte boundary.
     pub rows_are_byte_aligned: bool,
@@ -349,6 +353,16 @@ pub struct DecodeOptions {
     /// Resource limits for untrusted input.
     pub limits: Option<Limits>,
 }
+
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 0: 2D Group 3 coding.
+const T4_OPT_2D: u32 = 0x1;
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 1: uncompressed mode (unsupported).
+const T4_OPT_UNCOMPRESSED: u32 = 0x2;
+/// TIFF 6.0 Section 11 `T4Options` (tag 292) bit 2: `FILLBITS` byte-aligned EOLs.
+const T4_OPT_FILLBITS: u32 = 0x4;
+/// TIFF 6.0 Section 11 `T6Options` (tag 293) bit 1: uncompressed mode (unsupported).
+#[allow(dead_code)]
+const T6_OPT_UNCOMPRESSED: u32 = 0x2;
 
 impl DecodeOptions {
     /// Create strict options for the given encoding mode and dimensions.
@@ -402,8 +416,13 @@ impl DecodeOptions {
     /// TIFF 6.0 Section 10).
     ///
     /// Pass the strip's or tile's actual row count in `rows` (including a
-    /// shorter final strip). Sets [`EncodingMode::Group3_1D`],
-    /// `rows = Some(rows)`, `end_of_line = false`, `rows_are_byte_aligned = true`,
+    /// shorter final strip). Unlike PDF's `/Rows = 0` (unknown height),
+    /// `rows = 0` sets `Some(0)` and decodes zero rows without reading input;
+    /// for unknown-height streams, set `rows = None` with `allow_eof = true` or
+    /// `end_of_block = true`.
+    ///
+    /// Sets [`EncodingMode::Group3_1D`], `rows = Some(rows)`,
+    /// `end_of_line = false`, `rows_are_byte_aligned = true`,
     /// `end_of_block = false`, `allow_eof = false`, `msb_first = true`
     /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`
     /// (TIFF 6.0 / `libtiff` convention: CCITT white = `0` bit, black = `1` bit,
@@ -432,12 +451,19 @@ impl DecodeOptions {
     /// the tag is absent):
     /// - Bit 0 (`0x1`): `0` = [`EncodingMode::Group3_1D`], `1` = [`EncodingMode::Group3_2D`].
     /// - Bit 1 (`0x2`): uncompressed mode — returns `Err(Error::Unsupported)`.
-    /// - Bit 2 (`0x4`): `FILLBITS` — sets `rows_are_byte_aligned = true`
-    ///   (zero-padding before each EOL so EOL ends on a byte boundary).
+    /// - Bit 2 (`0x4`): `FILLBITS` — sets `rows_are_byte_aligned = true`, which
+    ///   accepts both ITU-T T.4 / TIFF `FILLBITS` alignment (EOL *ends* on a
+    ///   byte boundary, plus RFC 3949 `EOL + tag` alignment) and Ghostscript /
+    ///   PDF `EncodedByteAlign` alignment (EOL *starts* on a byte boundary).
     /// - Bits 3..31: unused per TIFF 6.0 and ignored.
     ///
-    /// Pass the strip's or tile's actual row count in `rows`. Sets
-    /// `rows = Some(rows)`, `end_of_line = true`, `end_of_block = false`,
+    /// Pass the strip's or tile's actual row count in `rows`. Unlike PDF's
+    /// `/Rows = 0` (unknown height), `rows = 0` sets `Some(0)` and decodes zero
+    /// rows without reading input; for unknown-height / marker-terminated
+    /// streams, set `end_of_block = true` or `rows = None` with
+    /// `allow_eof = true`.
+    ///
+    /// Sets `rows = Some(rows)`, `end_of_line = true`, `end_of_block = false`,
     /// `allow_eof = false`, `msb_first = true` (`FillOrder = 1`; set `false`
     /// for `FillOrder = 2`), `black_is_1 = true` (TIFF 6.0 / `libtiff`
     /// convention: CCITT white = `0` bit, black = `1` bit), and default
@@ -452,15 +478,15 @@ impl DecodeOptions {
         rows: u32,
         t4_options: u32,
     ) -> Result<Self, Error<Infallible>> {
-        if (t4_options & 0x2) != 0 {
+        if (t4_options & T4_OPT_UNCOMPRESSED) != 0 {
             return Err(Error::Unsupported);
         }
-        let encoding = if (t4_options & 0x1) != 0 {
+        let encoding = if (t4_options & T4_OPT_2D) != 0 {
             EncodingMode::Group3_2D
         } else {
             EncodingMode::Group3_1D
         };
-        let rows_are_byte_aligned = (t4_options & 0x4) != 0;
+        let rows_are_byte_aligned = (t4_options & T4_OPT_FILLBITS) != 0;
         Ok(DecodeOptions {
             columns,
             rows: Some(rows),
@@ -480,7 +506,12 @@ impl DecodeOptions {
     /// TIFF 6.0 Section 11).
     ///
     /// Pass the strip's or tile's actual row count in `rows` (including a
-    /// shorter final strip). Sets [`EncodingMode::Group4`], `rows = Some(rows)`,
+    /// shorter final strip). Unlike PDF's `/Rows = 0` (unknown height),
+    /// `rows = 0` sets `Some(0)` and decodes zero rows without reading input;
+    /// for unknown-height / marker-terminated streams, set `end_of_block = true`
+    /// or `rows = None` with `allow_eof = true`.
+    ///
+    /// Sets [`EncodingMode::Group4`], `rows = Some(rows)`,
     /// `end_of_line = false`, `rows_are_byte_aligned = false`,
     /// `end_of_block = false`, `allow_eof = false`, `msb_first = true`
     /// (`FillOrder = 1`; set `false` for `FillOrder = 2`), `black_is_1 = true`

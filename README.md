@@ -132,10 +132,11 @@ fn decode_pdf_ccitt(stream: &[u8], k: i32, columns: u32, rows: Option<u32>) -> V
 ### Format-to-options cheat sheet
 
 For all three TIFF constructors below, pass the strip's actual height as
-`strip_rows` and set `msb_first = fill_order != 2` (TIFF `FillOrder = 1` or
-absent is MSB-first; `2` is LSB-first). All three set `black_is_1 = true`
-(TIFF 6.0 / `libtiff` convention: CCITT white = `0`, black = `1`, matching
-`WhiteIsZero`), `end_of_block = false`, and `allow_eof = false`.
+`strip_rows` (`0` decodes zero rows, unlike PDF `/Rows = 0` for unknown height)
+and set `msb_first = fill_order != 2` (TIFF `FillOrder = 1` or absent is
+MSB-first; `2` is LSB-first). All three set `black_is_1 = true` (TIFF 6.0 /
+`libtiff` convention: CCITT white = `0`, black = `1`, matching `WhiteIsZero`),
+`end_of_block = false`, and `allow_eof = false`.
 
 | Format | Constructor & key options |
 |---|---|
