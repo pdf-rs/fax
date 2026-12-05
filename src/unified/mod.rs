@@ -129,10 +129,13 @@
 //! - **Encoding:** Only Group 4 encoding is currently provided (via
 //!   [`crate::encoder::Encoder`]); Group 3 1D/2D encoding is not implemented.
 
+mod decode;
 mod reader;
 mod rtc;
 mod stop;
+mod tables;
 
+pub use reader::{ByteSource, SliceInput};
 pub use stop::{StopCheck, StopReason};
 
 use alloc::vec::Vec;
@@ -140,12 +143,10 @@ use core::convert::Infallible;
 use core::fmt;
 use core::mem;
 
-use crate::decoder::{
-    colored_strict, decode_2d_line, DecodeError, DecodeStatus, Line2dStatus, RunDecode,
-};
-use crate::Color;
+use crate::decoder::{DecodeError, DecodeStatus};
 
-use reader::{ErrorCapturingReader, UnifiedReader};
+use decode::{decode_1d_line, decode_2d_line};
+use reader::UnifiedReader;
 use rtc::{is_direct_g3_rtc, probe_and_consume_rtc, PrepareOutcome, EOFB};
 
 /// Error type for the unified decoder.
@@ -616,14 +617,32 @@ pub struct Decoder<R> {
     stopped: Option<StopReason>,
 }
 
+impl<'a> Decoder<SliceInput<'a>> {
+    /// Create a new decoder directly from an in-memory byte slice using
+    /// 64-bit bulk refills (`u64::from_be_bytes` / `u64::from_le_bytes`).
+    ///
+    /// Preserves exact [`Decoder::bytes_used`], [`Limits::max_input_bytes`],
+    /// and [`StopCheck`] semantics with zero `unsafe` code. For a one-shot
+    /// callback API over `&[u8]`, see [`decode_slice`].
+    ///
+    /// # Errors
+    /// - [`Error::Stopped`] if `options.stop` has already fired.
+    /// - [`Error::Invalid`] if `options.columns == 0`, or if
+    ///   `!options.end_of_block && options.rows.is_none() && !options.allow_eof`.
+    /// - [`Error::LimitExceeded`] if height-delimited `columns * rows` exceeds
+    ///   [`Limits::max_pixels`].
+    pub fn from_slice(data: &'a [u8], options: DecodeOptions) -> Result<Self, Error<Infallible>> {
+        Self::from_source(SliceInput::new(data), options)
+    }
+}
+
 impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// Create a new decoder with the given options.
     ///
     /// Accepts any fallible byte iterator (for example `std::io::Read::bytes()`);
-    /// for an in-memory slice, wrap bytes with
-    /// `slice.iter().copied().map(Ok::<u8, std::convert::Infallible>)` or use
-    /// the [`decode`] convenience function. Construction prefills the internal
-    /// bit buffer unless height-delimited with `rows == Some(0)`.
+    /// for an in-memory byte slice, prefer [`Decoder::from_slice`] (or
+    /// [`decode_slice`]) for faster 64-bit bulk refills. Construction prefills
+    /// the internal bit buffer unless height-delimited with `rows == Some(0)`.
     ///
     /// # Errors
     /// - [`Error::Stopped`] if `options.stop` has already fired (checked before
@@ -634,6 +653,12 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     ///   [`Limits::max_pixels`], or initial prefill exceeds [`Limits::max_input_bytes`].
     /// - [`Error::Reader`] if `reader` returns an error during initial prefill.
     pub fn new(reader: R, options: DecodeOptions) -> Result<Self, Error<E>> {
+        Self::from_source(reader, options)
+    }
+}
+
+impl<R: ByteSource> Decoder<R> {
+    fn from_source(reader: R, options: DecodeOptions) -> Result<Self, Error<R::Error>> {
         options.stop.check()?;
         if options.columns == 0 {
             return Err(Error::Invalid);
@@ -654,10 +679,21 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
 
         let zero_height_delimited = height == Some(0);
+        let track_trailing_zeros = options.end_of_line
+            && !matches!(options.encoding, EncodingMode::Group4)
+            && options.damaged_rows_before_error > 0;
+        // 24-bit lookahead is safe whenever >= 24 bits follow every row
+        // (EOFB = 24 bits, RTC = 72 bits, or > 24 rows remaining), and for
+        // infallible in-memory slices (whose lookahead cannot trigger I/O errors).
+        let allow_24bit_lookahead =
+            R::IS_SLICE || options.end_of_block || height.is_some_and(|rows| rows > 24);
         let reader = UnifiedReader::new(
             reader,
             !options.msb_first,
             max_input_bytes,
+            track_trailing_zeros,
+            allow_24bit_lookahead,
+            &options.stop,
             !zero_height_delimited,
         )?;
 
@@ -696,7 +732,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     ///   return the same error; create a new [`Decoder`] to retry) while
     ///   preserving [`Decoder::transitions`], [`Decoder::lines_decoded`], and
     ///   [`Decoder::damaged_rows`] at the last committed row.
-    pub fn advance(&mut self) -> Result<DecodeStatus, Error<E>> {
+    pub fn advance(&mut self) -> Result<DecodeStatus, Error<R::Error>> {
         if let Some(reason) = self.stopped {
             return Err(Error::Stopped(reason));
         }
@@ -707,7 +743,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         result
     }
 
-    fn advance_row_inner(&mut self) -> Result<DecodeStatus, Error<E>> {
+    fn advance_row_inner(&mut self) -> Result<DecodeStatus, Error<R::Error>> {
         if self.finished {
             return Ok(DecodeStatus::End);
         }
@@ -727,22 +763,24 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
 
         let width = self.options.columns;
+        let next_lines = self.lines_decoded.checked_add(1);
         let next_pixels = self.pixels_emitted.checked_add(u64::from(width));
         let max_pixels = self.options.limits.as_ref().and_then(|l| l.max_pixels);
-        let check_pixel_budget = || {
-            if max_pixels.is_some_and(|max| next_pixels.map_or(true, |p| p > max)) {
-                Err(Error::LimitExceeded)
-            } else {
-                Ok(())
+        let check_row_budget = || -> Result<(u32, u64), Error<R::Error>> {
+            let lines = next_lines.ok_or(Error::LimitExceeded)?;
+            let pixels = next_pixels.ok_or(Error::LimitExceeded)?;
+            if max_pixels.is_some_and(|max| pixels > max) {
+                return Err(Error::LimitExceeded);
             }
+            Ok((lines, pixels))
         };
 
         // Drain any consecutive empty damaged rows discovered during an
         // earlier EOL/RTC scan (e.g., `EOL EOL EOL <row>`).
         if self.pending_empty_damaged_rows > 0 {
-            check_pixel_budget()?;
+            let (lines, pixels) = check_row_budget()?;
             self.pending_empty_damaged_rows -= 1;
-            return self.commit_substituted_damaged_row(next_pixels.expect("checked above"));
+            return self.commit_substituted_damaged_row(lines, pixels);
         }
 
         // Handle pre-row alignment, EOL framing, EOB markers (EOFB/RTC), and
@@ -755,24 +793,31 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 return Ok(DecodeStatus::End);
             }
             PrepareOutcome::EmptyDamagedRows(count) => {
-                check_pixel_budget()?;
+                let (lines, pixels) = check_row_budget()?;
                 debug_assert!(count >= 1);
                 self.pending_empty_damaged_rows = count - 1;
                 self.eol_already_consumed = true;
-                return self.commit_substituted_damaged_row(next_pixels.expect("checked above"));
+                return self.commit_substituted_damaged_row(lines, pixels);
             }
             PrepareOutcome::Ready => {}
         }
 
-        check_pixel_budget()?;
+        let (lines, pixels) = check_row_budget()?;
 
         self.current.clear();
         let can_recover = self.can_recover_damaged();
-        let is_height_last_row = !self.options.end_of_block
-            && self
-                .options
-                .rows
-                .is_some_and(|rows| self.lines_decoded + 1 >= rows);
+        let is_height_last_row = if !self.options.end_of_block {
+            if let Some(rows) = self.options.rows {
+                if !R::IS_SLICE && rows.saturating_sub(lines) < 24 {
+                    self.reader.cap_lookahead_16();
+                }
+                lines >= rows
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let mut decode_result = match self.options.encoding {
             EncodingMode::Group4 => self.decode_2d_row(),
@@ -797,8 +842,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 mem::swap(&mut self.reference, &mut self.current);
                 self.current.clear();
                 self.prev_row_damaged = false;
-                self.lines_decoded += 1;
-                self.pixels_emitted = next_pixels.expect("checked above");
+                self.lines_decoded = lines;
+                self.pixels_emitted = pixels;
                 if is_height_last_row {
                     self.reader.align_eod_in_place();
                     self.finished = true;
@@ -812,7 +857,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 }
                 self.reader.resync_to_eol(&self.options.stop)?;
                 self.eol_already_consumed = true;
-                self.commit_substituted_damaged_row(next_pixels.expect("checked above"))
+                self.commit_substituted_damaged_row(lines, pixels)
             }
             Err(err) => Err(err),
         }
@@ -822,18 +867,20 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// undamaged (and not row 0), otherwise substitute an all-white row.
     fn commit_substituted_damaged_row(
         &mut self,
+        next_lines: u32,
         next_pixels: u64,
-    ) -> Result<DecodeStatus, Error<E>> {
-        self.damaged_rows = self.damaged_rows.saturating_add(1);
-        if self.damaged_rows > self.options.damaged_rows_before_error {
+    ) -> Result<DecodeStatus, Error<R::Error>> {
+        if self.damaged_rows >= self.options.damaged_rows_before_error {
+            self.damaged_rows = self.damaged_rows.saturating_add(1);
             return Err(Error::Invalid);
         }
+        self.damaged_rows += 1;
         if self.prev_row_damaged || self.lines_decoded == 0 {
             self.reference.clear();
         }
         self.current.clear();
         self.prev_row_damaged = true;
-        self.lines_decoded += 1;
+        self.lines_decoded = next_lines;
         self.pixels_emitted = next_pixels;
         if !self.options.end_of_block
             && self
@@ -849,7 +896,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
 
     /// Check that an EOL (with optional fill/pad bits) or clean EOF follows a
     /// completed EOL-framed row before committing it under recovery mode.
-    fn verify_post_row_eol(&mut self) -> Result<(), Error<E>> {
+    fn verify_post_row_eol(&mut self) -> Result<(), Error<R::Error>> {
+        self.reader.fill_to(16, &self.options.stop)?;
         if self.reader.is_eol_ahead() {
             return Ok(());
         }
@@ -868,7 +916,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     }
 
     /// Consume pre-row alignment/EOL framing and detect EOB markers or clean EOF.
-    fn prepare_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_row(&mut self) -> Result<PrepareOutcome, Error<R::Error>> {
         match self.options.encoding {
             EncodingMode::Group4 => self.prepare_g4_row(),
             EncodingMode::Group3_1D => self.prepare_g3_row(false),
@@ -876,7 +924,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
     }
 
-    fn prepare_g4_row(&mut self) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_g4_row(&mut self) -> Result<PrepareOutcome, Error<R::Error>> {
+        self.reader.fill_to(16, &self.options.stop)?;
         if self.options.allow_eof && self.reader.at_clean_eof(&self.options.stop)? {
             return Ok(PrepareOutcome::EndOfBlock);
         }
@@ -909,7 +958,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
 
         if self.options.end_of_line {
-            self.reader.skip_to_eol(&self.options.stop)?;
+            self.reader.skip_to_eol_no_fill(&self.options.stop)?;
+            self.reader.fill_to(12, &self.options.stop)?;
             if self.reader.peek(12) == Some(1) {
                 self.reader.consume_no_fill(12);
                 return Ok(PrepareOutcome::EndOfBlock);
@@ -928,7 +978,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
                 return Ok(PrepareOutcome::EndOfBlock);
             }
             if self.reader.is_eol_ahead() {
-                self.reader.skip_to_eol(&self.options.stop)?;
+                self.reader.skip_to_eol_no_fill(&self.options.stop)?;
+                self.reader.fill_to(12, &self.options.stop)?;
                 if self.reader.peek(12) == Some(1) {
                     self.reader.consume_no_fill(12);
                     return Ok(PrepareOutcome::EndOfBlock);
@@ -942,7 +993,8 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         Ok(PrepareOutcome::Ready)
     }
 
-    fn prepare_g3_row(&mut self, is_2d: bool) -> Result<PrepareOutcome, Error<E>> {
+    fn prepare_g3_row(&mut self, is_2d: bool) -> Result<PrepareOutcome, Error<R::Error>> {
+        self.reader.fill_to(16, &self.options.stop)?;
         let consumed_eol = if self.eol_already_consumed {
             self.eol_already_consumed = false;
             true
@@ -992,7 +1044,10 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         Ok(PrepareOutcome::Ready)
     }
 
-    fn decode_g3_2d_row(&mut self) -> Result<(), Error<E>> {
+    fn decode_g3_2d_row(&mut self) -> Result<(), Error<R::Error>> {
+        if self.reader.valid_bits() == 0 {
+            self.reader.fill_to(16, &self.options.stop)?;
+        }
         let tag = match self.reader.peek(1) {
             Some(t) => t,
             None => return Err(self.reader.missing_bits_error()),
@@ -1011,22 +1066,14 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
         }
     }
 
-    fn decode_2d_row(&mut self) -> Result<(), Error<E>> {
-        let mut cap = ErrorCapturingReader::new(&mut self.reader, &self.options.stop);
-        let status = decode_2d_line(
-            &mut cap,
+    fn decode_2d_row(&mut self) -> Result<(), Error<R::Error>> {
+        decode_2d_line(
+            &mut self.reader,
             &self.reference,
             &mut self.current,
             self.options.columns,
-            true,
+            &self.options.stop,
         )
-        .map_err(|e| cap.map_decode_error(e))?;
-        cap.take_captured_error()?;
-        match status {
-            Line2dStatus::Complete => Ok(()),
-            Line2dStatus::Eof => Err(Error::Invalid),
-            Line2dStatus::CodeUnavailable => Err(self.reader.missing_bits_error()),
-        }
     }
 
     /// Get the decoded canonical transitions for the most recently decoded row.
@@ -1077,7 +1124,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Decoder<R> {
     /// [`Decoder::bytes_used`] to find the exact logical byte offset where the
     /// CCITT stream ended.
     pub fn bytes_consumed(&self) -> usize {
-        self.reader.bytes_read
+        self.reader.bytes_consumed()
     }
 
     /// Exact logical number of input bytes consumed up to the current decoder
@@ -1115,36 +1162,67 @@ pub fn pack_row(transitions: &[u32], width: u32, black_is_1: bool, dst: &mut [u8
         dst.len()
     );
     let row = &mut dst[..row_bytes];
-    let white_byte = if black_is_1 { 0x00 } else { 0xFF };
-    row.fill(white_byte);
+    if black_is_1 {
+        pack_row_inner::<true>(transitions, width, row);
+    } else {
+        pack_row_inner::<false>(transitions, width, row);
+    }
+}
 
-    let mut i = 0;
-    while i < transitions.len() {
-        let start = transitions[i].min(width) as usize;
-        let end = transitions.get(i + 1).copied().unwrap_or(width).min(width) as usize;
-        i += 2;
-        if start >= end {
-            continue;
-        }
-        let first_byte = start >> 3;
-        let last_byte = (end - 1) >> 3;
-        let start_mask = 0xFFu8 >> (start & 7);
-        let end_mask = 0xFFu8 << (7 - ((end - 1) & 7));
-        if first_byte == last_byte {
-            let mask = start_mask & end_mask;
-            if black_is_1 {
-                row[first_byte] |= mask;
-            } else {
-                row[first_byte] &= !mask;
-            }
-        } else if black_is_1 {
-            row[first_byte] |= start_mask;
-            row[first_byte + 1..last_byte].fill(0xFF);
-            row[last_byte] |= end_mask;
+fn pack_row_inner<const BLACK_IS_1: bool>(transitions: &[u32], width: u32, row: &mut [u8]) {
+    let white_byte = if BLACK_IS_1 { 0x00 } else { 0xFF };
+    row.fill(white_byte);
+    if transitions.is_empty() {
+        return;
+    }
+
+    let mut chunks = transitions.chunks_exact(2);
+    for pair in &mut chunks {
+        let start = pair[0].min(width) as usize;
+        let end = pair[1].min(width) as usize;
+        fill_black_span::<BLACK_IS_1>(row, start, end);
+    }
+    if let [last] = chunks.remainder() {
+        let start = (*last).min(width) as usize;
+        fill_black_span::<BLACK_IS_1>(row, start, width as usize);
+    }
+}
+
+#[inline(always)]
+fn fill_black_span<const BLACK_IS_1: bool>(row: &mut [u8], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first_byte = start >> 3;
+    let last_byte = (end - 1) >> 3;
+    let start_mask = 0xFFu8 >> (start & 7);
+    let end_mask = 0xFFu8 << (7 - ((end - 1) & 7));
+    if first_byte == last_byte {
+        let mask = start_mask & end_mask;
+        if BLACK_IS_1 {
+            row[first_byte] |= mask;
         } else {
-            row[first_byte] &= !start_mask;
-            row[first_byte + 1..last_byte].fill(0x00);
-            row[last_byte] &= !end_mask;
+            row[first_byte] &= !mask;
+        }
+        return;
+    }
+    if BLACK_IS_1 {
+        row[first_byte] |= start_mask;
+        row[last_byte] |= end_mask;
+    } else {
+        row[first_byte] &= !start_mask;
+        row[last_byte] &= !end_mask;
+    }
+    let mid_start = first_byte + 1;
+    if mid_start < last_byte {
+        let black_byte = if BLACK_IS_1 { 0xFF } else { 0x00 };
+        let mid = &mut row[mid_start..last_byte];
+        if mid.len() <= 16 {
+            for b in mid {
+                *b = black_byte;
+            }
+        } else {
+            mid.fill(black_byte);
         }
     }
 }
@@ -1179,54 +1257,20 @@ pub fn decode(
     Ok(())
 }
 
-/// Decode a single 1D (run-length) coded line into canonical `u32` transitions.
+/// Decode a CCITT-encoded image directly from an in-memory byte slice using
+/// [`Decoder::from_slice`] (64-bit bulk refills).
 ///
-/// Requires the decoded runs to sum to exact `width`, rejects interior
-/// zero-length runs (deliberate strictness; only a leading white zero-length
-/// run is allowed to start a line with black), and only stores edges strictly
-/// `< width`.
-fn decode_1d_line<E, R: Iterator<Item = Result<u8, E>>>(
-    reader: &mut UnifiedReader<R>,
-    current: &mut Vec<u32>,
-    width: u32,
-    stop: &StopCheck,
-) -> Result<(), Error<E>> {
-    let mut a0: u32 = 0;
-    let mut color = Color::White;
-    let mut start_of_row = true;
+/// Semantically identical to [`decode`], but avoids per-byte iterator refills
+/// when the compressed stream is already contiguous in memory.
+pub fn decode_slice(
+    input: &[u8],
+    options: DecodeOptions,
+    mut line_cb: impl FnMut(&[u32]),
+) -> Result<(), Error<Infallible>> {
+    let mut decoder = Decoder::from_slice(input, options)?;
 
-    while a0 < width {
-        let mut cap = ErrorCapturingReader::new(reader, stop);
-        let run = match colored_strict(color, &mut cap, true) {
-            RunDecode::Run(p) => {
-                cap.take_captured_error()?;
-                p
-            }
-            RunDecode::Unsupported => {
-                cap.take_captured_error()?;
-                return Err(Error::Unsupported);
-            }
-            RunDecode::Eol | RunDecode::Overflow => {
-                cap.take_captured_error()?;
-                return Err(Error::Invalid);
-            }
-            RunDecode::Unavailable => {
-                cap.take_captured_error()?;
-                return Err(reader.missing_bits_error());
-            }
-        };
-        if run == 0 && !start_of_row {
-            return Err(Error::Invalid);
-        }
-        a0 = a0.checked_add(run).ok_or(Error::Invalid)?;
-        if a0 > width {
-            return Err(Error::Invalid);
-        }
-        if a0 < width {
-            current.push(a0);
-        }
-        color = !color;
-        start_of_row = false;
+    while let DecodeStatus::Incomplete = decoder.advance()? {
+        line_cb(decoder.transitions());
     }
 
     Ok(())

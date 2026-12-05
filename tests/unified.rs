@@ -923,3 +923,356 @@ fn bit_order_byte_alignment_and_rtc_collision_edge_cases() {
         assert_eq!(lines, vec![vec![4]]);
     }
 }
+
+#[test]
+fn eof_budget_probe_does_not_drop_extra_byte_and_report_clean_eof() {
+    use fax::decoder::DecodeStatus;
+    use fax::maps::{mode, Mode};
+    use fax::unified::Decoder;
+
+    // 1-row G4 stream: V(0) (1 bit '1') + 7 zero pad bits = 1 byte (0x80),
+    // followed by 1 extra byte (0x80) that sits past max_input_bytes = 1.
+    // With rows_are_byte_aligned = true and allow_eof = true, prepare_g4_row
+    // calls at_clean_eof() both before and after align_to_byte(). The second
+    // check must NOT probe again and falsely report clean End.
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap(); // 1 bit -> 0x80
+    w.pad();
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap(); // 2nd byte
+    w.pad();
+    let data = w.finish();
+    assert_eq!(data.len(), 2);
+
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
+    opts.rows_are_byte_aligned = true;
+    opts.allow_eof = true;
+    opts.limits = Some(Limits::new(Some(1024), Some(1)));
+
+    let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
+    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    // Second advance hits max_input_bytes = 1 with 1 unread byte remaining:
+    // must return LimitExceeded, never a false End.
+    assert!(matches!(dec.advance(), Err(Error::LimitExceeded)));
+}
+
+#[test]
+fn split_g4_eofb_does_not_prefetch_past_marker() {
+    use fax::decoder::DecodeStatus;
+    use fax::maps::{mode, Mode, EDFB_HALF};
+    use fax::unified::Decoder;
+
+    struct FailingAfter {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    impl Iterator for FailingAfter {
+        type Item = Result<u8, &'static str>;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                Some(Ok(b))
+            } else {
+                Some(Err("prefetched past EOFB"))
+            }
+        }
+    }
+
+    // Case 1: Group 4 with end_of_line = true. Row 0 = EOL + V(0), then EOFB (24 bits).
+    // Place FailingAfter immediately at the end of the EOFB bytes.
+    for extra_fill in 0..8u8 {
+        let mut w = VecWriter::new();
+        w.write(EDFB_HALF).unwrap();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        if extra_fill > 0 {
+            w.write(Bits {
+                data: 0,
+                len: extra_fill,
+            })
+            .unwrap();
+        }
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        let bytes = w.finish();
+        let expected_len = bytes.len();
+
+        let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
+        opts.end_of_line = true;
+        let mut dec = Decoder::new(FailingAfter { bytes, pos: 0 }, opts).unwrap();
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+        assert_eq!(dec.bytes_consumed(), expected_len);
+    }
+
+    // Case 2: Group 4 with end_of_line = false and fill-padded EOFB (extra zero
+    // bits before first EOL so the fast 24-bit peek falls back to skip_to_eol).
+    for extra_fill in 1..8u8 {
+        let mut w = VecWriter::new();
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+        w.write(Bits {
+            data: 0,
+            len: extra_fill,
+        })
+        .unwrap();
+        w.write(EDFB_HALF).unwrap();
+        w.write(EDFB_HALF).unwrap();
+        let bytes = w.finish();
+        let expected_len = bytes.len();
+
+        let opts = DecodeOptions::new(EncodingMode::Group4, 8, None);
+        let mut dec = Decoder::new(FailingAfter { bytes, pos: 0 }, opts).unwrap();
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+        assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+        assert_eq!(dec.bytes_consumed(), expected_len);
+    }
+}
+
+#[test]
+fn dense_reference_horizontal_jump_matches_expected() {
+    use fax::maps::{mode, Mode};
+
+    // Dense alternating reference row (10,000 transitions), followed by a 2D row
+    // that skips 9,990 pixels in a single Horizontal mode and finishes with V(0)s.
+    let width = 10_000u32;
+    let mut w = VecWriter::new();
+    // Row 0: 5,000 Horizontal pairs of (white=1, black=1) -> transitions 1,2,3,...,9999.
+    for _ in 0..(width / 2) {
+        w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+        write_run(&mut w, Color::White, 1);
+        write_run(&mut w, Color::Black, 1);
+    }
+    // Row 1: Horizontal (white=9990, black=2) -> edges 9990, 9992; then V(0)s for
+    // 9993..9999 and width.
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    write_run(&mut w, Color::White, 9_990);
+    write_run(&mut w, Color::Black, 2);
+    for _ in 0..8 {
+        w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap();
+    }
+    let data = w.finish();
+
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, width, Some(2));
+    opts.end_of_block = false;
+    let mut rows = Vec::new();
+    decode(data.iter().copied(), opts, |t| {
+        assert_canonical(t, width);
+        rows.push(t.to_vec());
+    })
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].len(), 9_999);
+    assert_eq!(
+        rows[1],
+        vec![9_990, 9_992, 9_993, 9_994, 9_995, 9_996, 9_997, 9_998, 9_999]
+    );
+}
+
+#[test]
+fn overwide_makeup_chain_rejects_immediately() {
+    use fax::maps::{black, mode, white, Mode};
+    use fax::unified::Decoder;
+
+    // 10,000 copies of White make-up 64 on a 16-pixel-wide 1D row must fail
+    // immediately on the first make-up code, without reading the remaining bytes.
+    let mut w = VecWriter::new();
+    let w64 = white::encode(64).unwrap();
+    for _ in 0..10_000 {
+        w.write(w64).unwrap();
+    }
+    let data = w.finish();
+
+    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, 16, Some(1));
+    opts.end_of_line = false;
+    opts.end_of_block = false;
+    let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
+    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(
+        dec.bytes_consumed() <= 4,
+        "overwide 1D make-up chain consumed {} bytes",
+        dec.bytes_consumed()
+    );
+
+    // Same for 2D Horizontal mode (both white and black make-up chains).
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    for _ in 0..10_000 {
+        w.write(w64).unwrap();
+    }
+    let data = w.finish();
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 16, Some(1));
+    opts.end_of_block = false;
+    let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
+    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(
+        dec.bytes_consumed() <= 4,
+        "overwide 2D H white make-up chain consumed {} bytes",
+        dec.bytes_consumed()
+    );
+
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap();
+    w.write(white::encode(8).unwrap()).unwrap();
+    let b64 = black::encode(64).unwrap();
+    for _ in 0..10_000 {
+        w.write(b64).unwrap();
+    }
+    let data = w.finish();
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 16, Some(1));
+    opts.end_of_block = false;
+    let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, ()>), opts).unwrap();
+    assert!(matches!(dec.advance(), Err(Error::Invalid)));
+    assert!(
+        dec.bytes_consumed() <= 6,
+        "overwide 2D H black make-up chain consumed {} bytes",
+        dec.bytes_consumed()
+    );
+}
+
+#[test]
+fn markerless_final_row_respects_16bit_lookahead() {
+    use fax::decoder::DecodeStatus;
+    use fax::maps::{mode, Mode};
+    use fax::unified::Decoder;
+
+    struct FailAt {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    impl Iterator for FailAt {
+        type Item = Result<u8, &'static str>;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                Some(Ok(b))
+            } else {
+                Some(Err("over-prefetched past 16-bit window"))
+            }
+        }
+    }
+
+    // 2 rows of 8px G4, markerless (end_of_block = false, rows = Some(2)).
+    // Row 0 = H(4, 4) -> 10 bits; Row 1 = V(0), V(0) -> 2 bits (total 12 bits = 2 bytes).
+    // Provide 2 trailing slack bytes (4 bytes total = 32 bits) before FailAt fires.
+    // After bit 10, 16-bit lookahead fills to 22 bits (4 bytes) and stops; a 24-bit
+    // refill would pull byte 4 and trigger FailAt.
+    let mut w = VecWriter::new();
+    w.write(mode::encode(Mode::Horizontal).unwrap()).unwrap(); // 3 bits
+    write_run(&mut w, Color::White, 4); // 4 bits -> 7
+    write_run(&mut w, Color::Black, 4); // 3 bits -> 10
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap(); // 11
+    w.write(mode::encode(Mode::Vertical(0)).unwrap()).unwrap(); // 12
+    let mut bytes = w.finish();
+    assert_eq!(bytes.len(), 2);
+    bytes.extend_from_slice(&[0x00, 0x00]); // 16-bit lookahead slack, no 5th byte allowed
+
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 8, Some(2));
+    opts.end_of_block = false;
+    let mut dec = Decoder::new(FailAt { bytes, pos: 0 }, opts).unwrap();
+    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    assert_eq!(dec.transitions(), &[4]);
+    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
+    assert_eq!(dec.transitions(), &[4]);
+    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+}
+
+#[test]
+fn from_slice_and_decode_slice_match_iterator_across_modes_and_limits() {
+    use fax::decoder::DecodeStatus;
+    use fax::unified::{decode_slice, Decoder, StopCheck, StopReason};
+    use std::convert::Infallible;
+
+    // 1. Parity across G4, G3 1D, G3 2D, and LSB FillOrder=2 (including >8-byte bulk refills).
+    let g4 = read_hex_fixture("go/bw-gopher-g4.raw.hex");
+    let g3 = read_hex_fixture("go/bw-gopher-g3.raw.hex");
+    let g3_2d = read_hex_fixture("tiff/libtiff-g3-2d-176x8.raw.hex");
+    let g4_lsb: Vec<u8> = g4.iter().map(|b| b.reverse_bits()).collect();
+
+    let cases = vec![
+        (
+            g4.clone(),
+            DecodeOptions::new(EncodingMode::Group4, 153, Some(55)),
+        ),
+        (
+            g3.clone(),
+            DecodeOptions::new(EncodingMode::Group3_1D, 153, Some(55)),
+        ),
+        (
+            g3_2d.clone(),
+            DecodeOptions::tiff_group3(176, 8, 1).unwrap(),
+        ),
+        (g4_lsb, {
+            let mut o = DecodeOptions::new(EncodingMode::Group4, 153, Some(55));
+            o.msb_first = false;
+            o
+        }),
+    ];
+
+    for (data, opts) in cases {
+        let mut iter_rows = Vec::new();
+        let mut iter_dec =
+            Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts.clone()).unwrap();
+        while let DecodeStatus::Incomplete = iter_dec.advance().unwrap() {
+            iter_rows.push(iter_dec.transitions().to_vec());
+        }
+
+        let mut slice_rows = Vec::new();
+        let mut slice_dec = Decoder::from_slice(&data, opts.clone()).unwrap();
+        while let DecodeStatus::Incomplete = slice_dec.advance().unwrap() {
+            slice_rows.push(slice_dec.transitions().to_vec());
+        }
+        assert_eq!(slice_rows, iter_rows);
+        assert_eq!(slice_dec.bytes_used(), iter_dec.bytes_used());
+
+        let mut cb_rows = Vec::new();
+        decode_slice(&data, opts, |t| cb_rows.push(t.to_vec())).unwrap();
+        assert_eq!(cb_rows, iter_rows);
+    }
+
+    // 2. Exact bytes_used() with trailing garbage past EOFB on a >8-byte slice.
+    let mut with_trailer = g4.clone();
+    with_trailer.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44]);
+    let mut dec = Decoder::from_slice(&with_trailer, DecodeOptions::pdf(-1, 153)).unwrap();
+    let mut rows = 0;
+    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
+        rows += 1;
+    }
+    assert_eq!(rows, 55);
+    assert_eq!(dec.bytes_used(), g4.len());
+
+    // 3. Strict max_input_bytes enforcement on SliceInput (allow_eof = false).
+    let mut opts = DecodeOptions::new(EncodingMode::Group4, 153, None);
+    opts.limits = Some(Limits::new(None, Some(8)));
+    let mut dec = Decoder::from_slice(&g4, opts).unwrap();
+    let mut saw_limit = false;
+    loop {
+        match dec.advance() {
+            Ok(DecodeStatus::Incomplete) => {}
+            Ok(DecodeStatus::End) => break,
+            Err(Error::LimitExceeded) => {
+                saw_limit = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {:?}", other),
+        }
+    }
+    assert!(saw_limit);
+    assert!(dec.bytes_consumed() <= 8);
+
+    // 4. Short (<8 byte) slices work identically without panics.
+    let short_strip = [0x0A, 0xE0];
+    let mut short_rows = Vec::new();
+    decode_slice(&short_strip, DecodeOptions::tiff_group4(4, 2), |t| {
+        short_rows.push(t.to_vec())
+    })
+    .unwrap();
+    assert_eq!(short_rows, vec![vec![2], vec![3]]);
+
+    // 5. StopCheck fires immediately before reading bytes.
+    let mut stop_opts = DecodeOptions::pdf(-1, 153);
+    stop_opts.stop = StopCheck::new(|| Err(StopReason::Cancelled));
+    assert!(matches!(
+        Decoder::from_slice(&g4, stop_opts),
+        Err(Error::Stopped(StopReason::Cancelled))
+    ));
+}
