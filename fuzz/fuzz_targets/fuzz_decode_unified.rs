@@ -148,10 +148,20 @@ fuzz_target!(|data: &[u8]| {
                 assert!(dec.bytes_used() <= dec.bytes_consumed());
             }
             if let Some(limit) = max_bytes {
+                // `Limits::max_input_bytes` allows exactly one byte past the
+                // budget when `allow_eof` lets the decoder probe the source to
+                // tell a clean EOF from truncated input (see the note on
+                // `Limits::max_input_bytes`); `bytes_used` hides that byte.
                 assert!(
-                    dec.bytes_consumed() <= limit,
-                    "bytes_consumed {} exceeded limit {}",
+                    dec.bytes_consumed() <= limit + usize::from(allow_eof),
+                    "bytes_consumed {} exceeded limit {} plus the one probe byte",
                     dec.bytes_consumed(),
+                    limit
+                );
+                assert!(
+                    dec.bytes_used() <= limit,
+                    "bytes_used {} exceeded limit {}",
+                    dec.bytes_used(),
                     limit
                 );
             }
