@@ -8,6 +8,7 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4.9"
 hayro-ccitt = "0.5.0"
 
@@ -48,6 +49,13 @@ bench = false
 [[bin]]
 name = "fuzz_diff_oracles"
 path = "fuzz_targets/fuzz_diff_oracles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_structured_tokens"
+path = "fuzz_targets/fuzz_structured_tokens.rs"
 test = false
 doc = false
 bench = false

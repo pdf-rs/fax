@@ -1,6 +1,6 @@
 //! EOFB and Group 3 RTC marker detection helpers.
 
-use super::reader::UnifiedReader;
+use super::reader::{ByteSource, UnifiedReader};
 use super::{Error, StopCheck};
 
 pub(super) const EOFB: u32 = 0x001001; // Two 12-bit EOL markers.
@@ -16,11 +16,11 @@ pub(super) enum PrepareOutcome {
 /// True when an unaligned Group 3 RTC immediately follows the previous row
 /// without intervening byte-alignment padding (`end_of_line = false`,
 /// `rows_are_byte_aligned = true`).
-pub(super) fn is_direct_g3_rtc<E, R: Iterator<Item = Result<u8, E>>>(
+pub(super) fn is_direct_g3_rtc<R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     is_2d: bool,
     stop: &StopCheck,
-) -> Result<bool, Error<E>> {
+) -> Result<bool, Error<R::Error>> {
     if reader.bits_to_byte_boundary() == 0 {
         return Ok(false);
     }
@@ -44,13 +44,13 @@ pub(super) fn is_direct_g3_rtc<E, R: Iterator<Item = Result<u8, E>>>(
 ///   `PrepareOutcome::EndOfBlock`.
 /// - When `can_recover` is `true`, `1..=4` extra EOLs followed by row data
 ///   return `PrepareOutcome::EmptyDamagedRows` instead of failing.
-pub(super) fn probe_and_consume_rtc<E, R: Iterator<Item = Result<u8, E>>>(
+pub(super) fn probe_and_consume_rtc<R: ByteSource>(
     reader: &mut UnifiedReader<R>,
     is_2d: bool,
     allow_eof: bool,
     can_recover: bool,
     stop: &StopCheck,
-) -> Result<PrepareOutcome, Error<E>> {
+) -> Result<PrepareOutcome, Error<R::Error>> {
     if is_2d {
         // Neither a 1D row (tag=1, max 7 leading zeros) nor a 2D row (tag=0,
         // max 6 leading zeros) can follow a tag bit with 9 zeros.
