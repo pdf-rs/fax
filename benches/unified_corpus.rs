@@ -32,7 +32,6 @@
 //! numbers are per-decode averages and not timer noise; the best of five
 //! samples is reported.
 
-use fax::decoder::DecodeStatus;
 use fax::unified::{decode, decode_slice, DecodeOptions, Decoder, EncodingMode};
 use std::convert::Infallible;
 use std::env;
@@ -147,7 +146,7 @@ fn load_corpus(root: &Path) -> Vec<Fixture> {
 }
 
 fn options(fixture: &Fixture) -> DecodeOptions {
-    DecodeOptions::new(EncodingMode::Group4, fixture.width, Some(fixture.height))
+    DecodeOptions::new(EncodingMode::Group4, fixture.width)
 }
 
 /// Per-decode time: the fastest of `SAMPLES` samples, where each sample
@@ -179,12 +178,12 @@ fn rows_decode_slice(data: &[u8], opts: &DecodeOptions) -> u32 {
 }
 
 fn rows_decoder_slice(data: &[u8], opts: &DecodeOptions) -> u32 {
-    let row_bytes = ((opts.columns as usize) + 7) / 8;
+    let row_bytes = ((opts.columns() as usize) + 7) / 8;
     let mut packed = vec![0u8; row_bytes.max(1)];
     let mut rows = 0u32;
     let mut dec = Decoder::from_slice(data, opts.clone()).expect("Decoder::from_slice");
-    while let DecodeStatus::Incomplete = dec.advance().expect("advance") {
-        dec.pack_row(&mut packed);
+    while let Some(row) = dec.next_row().expect("next_row") {
+        row.pack(&mut packed);
         rows += 1;
     }
     rows
@@ -197,13 +196,13 @@ fn rows_decode_iter(data: &[u8], opts: &DecodeOptions) -> u32 {
 }
 
 fn rows_decoder_iter(data: &[u8], opts: &DecodeOptions) -> u32 {
-    let row_bytes = ((opts.columns as usize) + 7) / 8;
+    let row_bytes = ((opts.columns() as usize) + 7) / 8;
     let mut packed = vec![0u8; row_bytes.max(1)];
     let mut rows = 0u32;
     let reader = data.iter().copied().map(Ok::<u8, Infallible>);
     let mut dec = Decoder::new(reader, opts.clone()).expect("Decoder::new");
-    while let DecodeStatus::Incomplete = dec.advance().expect("advance") {
-        dec.pack_row(&mut packed);
+    while let Some(row) = dec.next_row().expect("next_row") {
+        row.pack(&mut packed);
         rows += 1;
     }
     rows

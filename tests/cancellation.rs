@@ -2,12 +2,11 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use fax::decoder::DecodeStatus;
 use fax::encoder::Encoder;
 use fax::unified::{
-    decode, DecodeOptions, Decoder, EncodingMode, Error, Limits, StopCheck, StopReason,
+    decode, Color, DecodeOptions, Decoder, EncodingMode, Error, Limits, StopCheck, StopReason,
 };
-use fax::{Color, VecWriter};
+use fax::VecWriter;
 
 fn countdown_stop(checks_before_stop: usize, reason: StopReason) -> StopCheck {
     let remaining = Arc::new(AtomicUsize::new(checks_before_stop));
@@ -85,8 +84,7 @@ fn stop_none_matches_regular_decode() {
         vec![Color::White; 4],
     ];
     let data = encode_g4_rows(&rows, 4);
-    let mut opts = DecodeOptions::pdf(-1, 4);
-    opts.stop = StopCheck::none();
+    let opts = DecodeOptions::pdf(-1, 4).with_stop(StopCheck::none());
     let mut out = Vec::new();
     decode(data.iter().copied(), opts, |t| out.push(t.to_vec())).unwrap();
     assert_eq!(out, vec![vec![1, 2, 3], vec![0, 2], vec![]]);
@@ -96,8 +94,7 @@ fn stop_none_matches_regular_decode() {
 fn cancels_immediately_before_pulling_any_bytes() {
     let data = encode_g4_rows(&vec![vec![Color::White; 8]; 4], 8);
     for reason in [StopReason::Cancelled, StopReason::TimedOut] {
-        let mut opts = DecodeOptions::pdf(-1, 8);
-        opts.stop = StopCheck::new(move || Err(reason));
+        let opts = DecodeOptions::pdf(-1, 8).with_stop(StopCheck::new(move || Err(reason)));
         let mut pulled = 0usize;
         let mut emitted = 0usize;
         let err = decode(data.iter().copied().inspect(|_| pulled += 1), opts, |_| {
@@ -122,8 +119,7 @@ fn cancels_mid_image_in_callback_and_preserves_decoder_state() {
 
     // Callback cancellation via decode stops cleanly after row 2.
     let flag = Arc::new(AtomicBool::new(false));
-    let mut opts = DecodeOptions::pdf(-1, 4);
-    opts.stop = StopCheck::from_atomic(flag.clone());
+    let opts = DecodeOptions::pdf(-1, 4).with_stop(StopCheck::from_atomic(flag.clone()));
     let mut seen = Vec::new();
     let err = decode(data.iter().copied(), opts, |t| {
         seen.push(t.to_vec());
@@ -135,22 +131,20 @@ fn cancels_mid_image_in_callback_and_preserves_decoder_state() {
     assert!(matches!(err, Error::Stopped(StopReason::Cancelled)));
     assert_eq!(seen, vec![vec![2], vec![0, 2]]);
 
-    // Streaming advance keeps the last committed row intact and latches Stopped.
+    // Streaming next_row keeps the last committed row intact and latches Stopped.
     let timed_out = Arc::new(AtomicBool::new(false));
     let timed_out_clone = timed_out.clone();
-    let mut opts2 = DecodeOptions::pdf(-1, 4);
-    opts2.stop = StopCheck::new(move || {
+    let opts2 = DecodeOptions::pdf(-1, 4).with_stop(StopCheck::new(move || {
         if timed_out_clone.load(Ordering::Relaxed) {
             Err(StopReason::TimedOut)
         } else {
             Ok(())
         }
-    });
+    }));
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts2).unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.transitions(), &[2]);
+    assert_eq!(dec.next_row().unwrap().unwrap().transitions(), &[2]);
     timed_out.store(true, Ordering::Relaxed);
-    let err2 = dec.advance().unwrap_err();
+    let err2 = dec.next_row().unwrap_err();
     assert!(matches!(err2, Error::Stopped(StopReason::TimedOut)));
     assert_eq!(dec.transitions(), &[2]);
     assert_eq!(dec.lines_decoded(), 1);
@@ -158,7 +152,7 @@ fn cancels_mid_image_in_callback_and_preserves_decoder_state() {
     // Even if the flag is cleared again, the decoder remains latched in Stopped.
     timed_out.store(false, Ordering::Relaxed);
     assert!(matches!(
-        dec.advance(),
+        dec.next_row(),
         Err(Error::Stopped(StopReason::TimedOut))
     ));
     assert_eq!(dec.transitions(), &[2]);
@@ -192,17 +186,17 @@ fn cancels_inside_single_large_1d_and_2d_scanlines() {
 
     // Allow Decoder::new check (1) + row-entry check (1), stop on the first
     // 4,096-byte reader check inside the scanline.
-    let mut opts_1d = DecodeOptions::new(EncodingMode::Group3_1D, 24_000, Some(1));
-    opts_1d.end_of_line = false;
-    opts_1d.end_of_block = false;
-    opts_1d.limits = Some(Limits::unbounded());
-    opts_1d.stop = countdown_stop(2, StopReason::Cancelled);
+    let opts_1d = DecodeOptions::new(EncodingMode::Group3_1D, 24_000)
+        .with_height(1)
+        .with_end_of_line(false)
+        .with_limits(Some(Limits::unbounded()))
+        .with_stop(countdown_stop(2, StopReason::Cancelled));
 
     let mut dec_1d =
         Decoder::new(bytes_1d.iter().copied().map(Ok::<u8, Infallible>), opts_1d).unwrap();
-    let err_1d = dec_1d.advance().unwrap_err();
+    let err_1d = dec_1d.next_row().unwrap_err();
     assert!(matches!(err_1d, Error::Stopped(StopReason::Cancelled)));
-    assert_eq!(dec_1d.bytes_consumed(), 4096);
+    assert_eq!(dec_1d.bytes_loaded(), 4096);
 
     // 2D (Group 4): single wide alternating row spanning > 8 KiB.
     let wide_row: Vec<Color> = (0..16_000)
@@ -217,21 +211,20 @@ fn cancels_inside_single_large_1d_and_2d_scanlines() {
     let bytes_2d = encode_g4_rows(&[wide_row], 16_000);
     assert!(bytes_2d.len() > 8_192);
 
-    let mut opts_2d = DecodeOptions::pdf(-1, 16_000);
-    opts_2d.stop = countdown_stop(2, StopReason::TimedOut);
+    let opts_2d = DecodeOptions::pdf(-1, 16_000).with_stop(countdown_stop(2, StopReason::TimedOut));
 
     let mut dec_2d =
         Decoder::new(bytes_2d.iter().copied().map(Ok::<u8, Infallible>), opts_2d).unwrap();
-    let err_2d = dec_2d.advance().unwrap_err();
+    let err_2d = dec_2d.next_row().unwrap_err();
     assert!(matches!(err_2d, Error::Stopped(StopReason::TimedOut)));
-    assert_eq!(dec_2d.bytes_consumed(), 4096);
+    assert_eq!(dec_2d.bytes_loaded(), 4096);
 
     // Latched terminal stopped state prevents mid-row desync on retry.
     assert!(matches!(
-        dec_2d.advance(),
+        dec_2d.next_row(),
         Err(Error::Stopped(StopReason::TimedOut))
     ));
-    assert_eq!(dec_2d.bytes_consumed(), 4096);
+    assert_eq!(dec_2d.bytes_loaded(), 4096);
     assert_eq!(dec_2d.lines_decoded(), 0);
 }
 
@@ -240,15 +233,15 @@ fn cancels_during_long_damaged_row_resync_without_swallowing_stop() {
     let mut data = vec![0x00, 0x1F];
     data.resize(10_000, 0xFF);
 
-    let mut opts = DecodeOptions::pdf(0, 8);
-    opts.end_of_line = true;
-    opts.damaged_rows_before_error = 5;
-    opts.stop = countdown_stop(2, StopReason::Cancelled);
+    let opts = DecodeOptions::pdf(0, 8)
+        .with_end_of_line(true)
+        .with_damaged_rows_before_error(5)
+        .with_stop(countdown_stop(2, StopReason::Cancelled));
 
     let mut dec = Decoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
-    let err = dec.advance().unwrap_err();
+    let err = dec.next_row().unwrap_err();
     assert!(matches!(err, Error::Stopped(StopReason::Cancelled)));
-    assert_eq!(dec.bytes_consumed(), 4096);
+    assert_eq!(dec.bytes_loaded(), 4096);
     assert_eq!(dec.damaged_rows(), 0);
 }
 

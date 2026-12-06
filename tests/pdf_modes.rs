@@ -9,16 +9,15 @@ use common::{
     bits_to_bytes_msb, decode_packed_all, encode_pdf_stream, pack_bits, push_1d_run, push_bits,
     unhex, FailingIter, EOL, MH1, MH2, MMR1, MR2,
 };
-use fax::decoder::{pels, DecodeStatus};
 use fax::maps::EOL as EOL_BITS;
-use fax::unified::{decode, pack_row, DecodeOptions, Decoder, EncodingMode, Error, Limits};
-use fax::{
-    Bits,
-    Color::{self, Black, White},
+use fax::unified::{
+    decode, pack_row, pels, Color, DecodeOptions, Decoder, EncodingMode, Error, Limits, Termination,
 };
+use fax::Bits;
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::rc::Rc;
+use Color::{Black, White};
 
 const RAW_19X6_B0: &str = "ca71bfea333f0ff0dfffffff00001faaaabf";
 const RAW_19X6_B1: &str = "358e4015ccc0f00f20000000ffffe0555540";
@@ -72,27 +71,27 @@ fn pdf_ccitt_encode_decode_matrix_19x6() {
         let data = encode_pdf_stream(&rows_colors, k, eol, align, fillbits_style, eob);
         let expected = if black_is_1 { &exp_b1 } else { &exp_b0 };
 
-        let mut opts = DecodeOptions::pdf(k, 19);
-        opts.end_of_line = eol;
-        opts.rows_are_byte_aligned = align;
-        opts.end_of_block = eob;
-        opts.black_is_1 = black_is_1;
-        opts.rows = if eob { None } else { Some(6) };
+        let opts = DecodeOptions::pdf(k, 19)
+            .with_end_of_line(eol)
+            .with_byte_aligned(align)
+            .with_termination(if eob {
+                Termination::Marker
+            } else {
+                Termination::Height(6)
+            })
+            .with_black_is_1(black_is_1);
 
         let (rows, packed) = decode_packed_all(&data, opts.clone());
         assert_eq!(rows, 6, "{}: row count", name);
         assert_eq!(&packed, expected, "{}: packed output mismatch", name);
 
         if !eob {
-            let mut eof_opts = opts.clone();
-            eof_opts.rows = None;
+            let eof_opts = opts.clone().with_termination(Termination::Eof);
             let (r2, p2) = decode_packed_all(&data, eof_opts);
             assert_eq!(r2, 6, "{} (Rows=0 EOF)", name);
             assert_eq!(&p2, expected, "{} (Rows=0 EOF)", name);
 
-            let mut eob_eof_opts = opts;
-            eob_eof_opts.end_of_block = true;
-            eob_eof_opts.rows = None;
+            let eob_eof_opts = opts.with_termination(Termination::Marker);
             let (r3, p3) = decode_packed_all(&data, eob_eof_opts);
             assert_eq!(r3, 6, "{} (EOB=true clean EOF)", name);
             assert_eq!(&p3, expected, "{} (EOB=true clean EOF)", name);
@@ -115,8 +114,7 @@ fn pdf_end_of_line_optional_and_required_all_k() {
         (false, &g4_with_eols, true),
         (false, &g4_bare, true),
     ] {
-        let mut opts = DecodeOptions::pdf(-1, 4);
-        opts.end_of_line = eol;
+        let opts = DecodeOptions::pdf(-1, 4).with_end_of_line(eol);
         let mut got = Vec::new();
         let res = decode(data.iter().copied(), opts, |t| got.push(t.to_vec()));
         if should_ok {
@@ -138,10 +136,13 @@ fn pdf_end_of_line_optional_and_required_all_k() {
         (false, false, &g3_bare, true),
         (true, false, &g3_bare, false),
     ] {
-        let mut opts = DecodeOptions::pdf(0, 4);
-        opts.end_of_line = eol;
-        opts.end_of_block = eob;
-        opts.rows = Some(2);
+        let opts = DecodeOptions::pdf(0, 4)
+            .with_end_of_line(eol)
+            .with_termination(if eob {
+                Termination::Marker
+            } else {
+                Termination::Height(2)
+            });
         let mut got = Vec::new();
         let res = decode(data.iter().copied(), opts, |t| got.push(t.to_vec()));
         if should_ok {
@@ -155,10 +156,13 @@ fn pdf_end_of_line_optional_and_required_all_k() {
     let g3_2d_with_eols = pack_bits(&[EOL, "1", MH1, EOL, "0", MR2, &rtc2d]);
     let g3_2d_bare_tag = pack_bits(&["1", MH1, "0", MR2]);
     for (eob, data) in [(true, &g3_2d_with_eols), (false, &g3_2d_bare_tag)] {
-        let mut opts = DecodeOptions::pdf(4, 4);
-        opts.end_of_line = false;
-        opts.end_of_block = eob;
-        opts.rows = Some(2);
+        let opts = DecodeOptions::pdf(4, 4)
+            .with_end_of_line(false)
+            .with_termination(if eob {
+                Termination::Marker
+            } else {
+                Termination::Height(2)
+            });
         let mut got = Vec::new();
         decode(data.iter().copied(), opts, |t| got.push(t.to_vec())).unwrap();
         assert_eq!(got, exp, "G3 2D eob={}", eob);
@@ -184,24 +188,22 @@ fn pdf_encoded_byte_align_all_k_and_bare_tag_collision() {
         ("pdf_pre_eol_0pad", &pdf_pre_eol_0pad),
         ("pdf_pre_eol_1pad", &pdf_pre_eol_1pad),
     ] {
-        let mut opts = DecodeOptions::pdf(0, 8);
-        opts.end_of_line = true;
-        opts.rows_are_byte_aligned = true;
+        let opts = DecodeOptions::pdf(0, 8)
+            .with_end_of_line(true)
+            .with_byte_aligned(true);
         let mut got = Vec::new();
         decode(data.iter().copied(), opts, |t| got.push(t.to_vec())).unwrap();
         assert_eq!(got, vec![vec![2u32, 5], vec![]], "{}", label);
     }
 
     let g3_1d_opt = pack_bits(&[EOL, MH1, "000000", EOL, MH2, "00000", &rtc1d]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.rows_are_byte_aligned = true;
+    let opts = DecodeOptions::pdf(0, 4).with_byte_aligned(true);
     let mut got = Vec::new();
     decode(g3_1d_opt.into_iter(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![2u32], vec![3u32]]);
 
     let g3_2d_opt = pack_bits(&[EOL, "1", MH1, "00000", EOL, "0", MR2, "0000000", &rtc2d]);
-    let mut opts = DecodeOptions::pdf(4, 4);
-    opts.rows_are_byte_aligned = true;
+    let opts = DecodeOptions::pdf(4, 4).with_byte_aligned(true);
     let mut got = Vec::new();
     decode(g3_2d_opt.into_iter(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![2u32], vec![3u32]]);
@@ -213,11 +215,10 @@ fn pdf_encoded_byte_align_all_k_and_bare_tag_collision() {
         "0000000", // 7 zero pad bits to byte boundary
         "0", "0000010", "1", // tag=0, V(-3) -> a1=1, V(0) -> a1=10 => [1]
     ]);
-    let mut opts = DecodeOptions::pdf(4, 10);
-    opts.end_of_line = false;
-    opts.rows_are_byte_aligned = true;
-    opts.end_of_block = false;
-    opts.rows = Some(2);
+    let opts = DecodeOptions::pdf(4, 10)
+        .with_end_of_line(false)
+        .with_byte_aligned(true)
+        .with_height(2);
     let mut got = Vec::new();
     decode(collision.into_iter(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![4u32], vec![1u32]]);
@@ -236,16 +237,14 @@ fn pdf_end_of_block_rows_and_allow_eof() {
         (0, true, pack_bits(&[&rtc1d])),
         (4, true, pack_bits(&[&rtc2d])),
     ] {
-        let mut opts = DecodeOptions::pdf(k, 4);
-        opts.end_of_line = eol;
+        let opts = DecodeOptions::pdf(k, 4).with_end_of_line(eol);
         let mut rows = 0;
         decode(data.into_iter(), opts, |_| rows += 1).unwrap();
         assert_eq!(rows, 0);
     }
 
     let trailing_eol = pack_bits(&[EOL, MH1, EOL, MH2, EOL]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
+    let opts = DecodeOptions::pdf(0, 4).with_end_of_line(true);
     let mut got = Vec::new();
     decode(trailing_eol.into_iter(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![2u32], vec![3u32]]);
@@ -261,16 +260,13 @@ fn pdf_end_of_block_rows_and_allow_eof() {
     assert_eq!(got, vec![vec![2u32]]);
 
     let seven_eols = pack_bits(&[EOL, MH1, &[EOL; 7].concat()]);
-    let mut opts = DecodeOptions::pdf(0, 4);
-    opts.end_of_line = true;
+    let opts = DecodeOptions::pdf(0, 4).with_end_of_line(true);
     let mut got = Vec::new();
     decode(seven_eols.into_iter(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![2u32]]);
 
     let two_rows = pack_bits(&[MMR1, MR2]);
-    let mut opts = DecodeOptions::pdf(-1, 4);
-    opts.end_of_block = false;
-    opts.rows = Some(3);
+    let opts = DecodeOptions::pdf(-1, 4).with_height(3);
     let mut got = Vec::new();
     decode(two_rows.iter().copied(), opts, |t| got.push(t.to_vec())).unwrap();
     assert_eq!(got, vec![vec![2u32], vec![3u32]]);
@@ -279,8 +275,7 @@ fn pdf_end_of_block_rows_and_allow_eof() {
     let res = decode(truncated_h.into_iter(), DecodeOptions::pdf(-1, 4), |_| {});
     assert!(matches!(res, Err(Error::Invalid)));
 
-    let mut opts = DecodeOptions::pdf(-1, 4);
-    opts.limits = Some(Limits::new(None, Some(1)));
+    let opts = DecodeOptions::pdf(-1, 4).with_limits(Some(Limits::new(None, Some(1))));
     let res = decode(two_rows.into_iter(), opts, |_| {});
     assert!(matches!(res, Err(Error::LimitExceeded)));
 }
@@ -288,14 +283,12 @@ fn pdf_end_of_block_rows_and_allow_eof() {
 #[test]
 fn pdf_black_is_1_and_pack_row_exhaustive() {
     let g4 = pack_bits(&[MMR1, MR2, EOL, EOL]);
-    let mut opts_b0 = DecodeOptions::pdf(-1, 4);
-    opts_b0.black_is_1 = false;
+    let opts_b0 = DecodeOptions::pdf(-1, 4).with_black_is_1(false);
     let (r0, p0) = decode_packed_all(&g4, opts_b0);
     assert_eq!(r0, 2);
     assert_eq!(p0, vec![0b1100_1111, 0b1110_1111]);
 
-    let mut opts_b1 = DecodeOptions::pdf(-1, 4);
-    opts_b1.black_is_1 = true;
+    let opts_b1 = DecodeOptions::pdf(-1, 4).with_black_is_1(true);
     let (r1, p1) = decode_packed_all(&g4, opts_b1);
     assert_eq!(r1, 2);
     assert_eq!(p1, vec![0b0011_0000, 0b0001_0000]);
@@ -355,8 +348,7 @@ fn itu_t4_tiff6_chained_2560_makeup_codes() {
         push_bits(&mut bits, EOL_BITS);
     }
     let g3_data = bits_to_bytes_msb(&bits);
-    let mut opts = DecodeOptions::pdf(0, width);
-    opts.end_of_line = true;
+    let opts = DecodeOptions::pdf(0, width).with_end_of_line(true);
     let mut rows = Vec::new();
     decode(g3_data.into_iter(), opts, |t| rows.push(t.to_vec())).unwrap();
     assert_eq!(rows, vec![vec![5194]]);
@@ -387,8 +379,7 @@ fn g3_2d_zero_tag_rtc_and_partial_rtc_at_eof() {
     // libtiff Fax3Close writes (EOL + 0) x 6 for Group 3 2D RTC.
     let rtc2d_zero = [EOL, "0"].repeat(6).concat();
     let stream = pack_bits(&[EOL, "1", MH1, EOL, "0", MR2, &rtc2d_zero]);
-    let mut opts = DecodeOptions::pdf(4, 4);
-    opts.end_of_line = true;
+    let opts = DecodeOptions::pdf(4, 4).with_end_of_line(true);
     let mut out = Vec::new();
     decode(stream.into_iter(), opts.clone(), |t| out.push(t.to_vec())).unwrap();
     assert_eq!(out, vec![vec![2u32], vec![3u32]]);
@@ -407,13 +398,12 @@ fn g3_2d_zero_tag_rtc_and_partial_rtc_at_eof() {
         let partial_1d = [EOL].repeat(count).concat();
         let data_1d = pack_bits(&[EOL, MH1, &partial_1d]);
 
-        let mut pdf_opts = DecodeOptions::pdf(0, 4);
-        pdf_opts.end_of_line = true;
+        let pdf_opts = DecodeOptions::pdf(0, 4).with_end_of_line(true);
         let mut out = Vec::new();
         decode(data_1d.iter().copied(), pdf_opts, |t| out.push(t.to_vec())).unwrap();
         assert_eq!(out, vec![vec![2u32]], "1D partial RTC count={}", count);
 
-        let strict_opts = DecodeOptions::new(EncodingMode::Group3_1D, 4, None);
+        let strict_opts = DecodeOptions::new(EncodingMode::Group3_1D, 4);
         assert!(
             matches!(
                 decode(data_1d.into_iter(), strict_opts, |_| {}),
@@ -425,8 +415,7 @@ fn g3_2d_zero_tag_rtc_and_partial_rtc_at_eof() {
 
         let partial_2d = [EOL, "1"].repeat(count).concat();
         let data_2d = pack_bits(&[EOL, "1", MH1, &partial_2d]);
-        let mut pdf_2d = DecodeOptions::pdf(4, 4);
-        pdf_2d.end_of_line = true;
+        let pdf_2d = DecodeOptions::pdf(4, 4).with_end_of_line(true);
         let mut out = Vec::new();
         decode(data_2d.iter().copied(), pdf_2d, |t| out.push(t.to_vec())).unwrap();
         assert_eq!(out, vec![vec![2u32]], "2D partial RTC count={}", count);
@@ -445,9 +434,9 @@ fn exact_byte_budget_and_multi_byte_zero_tail_at_eof() {
             pack_bits(&[EOL, "1", MH1, EOL, "0", MR2]),
         ),
     ] {
-        let mut opts = DecodeOptions::pdf(k, 4);
-        opts.end_of_line = eol;
-        opts.limits = Some(Limits::new(None, Some(data.len())));
+        let opts = DecodeOptions::pdf(k, 4)
+            .with_end_of_line(eol)
+            .with_limits(Some(Limits::new(None, Some(data.len()))));
         let mut out = Vec::new();
         decode(data.iter().copied(), opts.clone(), |t| out.push(t.to_vec())).unwrap();
         assert_eq!(out, vec![vec![2u32], vec![3u32]], "{}", label);
@@ -495,17 +484,16 @@ fn no_prefetch_past_eob_and_exact_bytes_used() {
         DecodeOptions::pdf(-1, 4),
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.transitions(), &[] as &[u32]);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    let row = dec.next_row().unwrap().expect("row 0");
+    assert_eq!(row.transitions(), &[] as &[u32]);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.bytes_used(), g4_stream.len());
     assert_eq!(pulled.get(), g4_stream.len());
 
     let rtc1d = [EOL; 6].concat();
     let g3_stream = pack_bits(&[EOL, MH1, &rtc1d]);
     let pulled = Rc::new(Cell::new(0));
-    let mut g3_opts = DecodeOptions::pdf(0, 4);
-    g3_opts.end_of_line = true;
+    let g3_opts = DecodeOptions::pdf(0, 4).with_end_of_line(true);
     let mut dec = Decoder::new(
         FailingIter {
             data: &g3_stream,
@@ -516,9 +504,9 @@ fn no_prefetch_past_eob_and_exact_bytes_used() {
         g3_opts,
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.transitions(), &[2u32]);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    let row = dec.next_row().unwrap().expect("row 0");
+    assert_eq!(row.transitions(), &[2u32]);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.bytes_used(), g3_stream.len());
     assert_eq!(pulled.get(), g3_stream.len());
 
@@ -529,8 +517,8 @@ fn no_prefetch_past_eob_and_exact_bytes_used() {
         DecodeOptions::pdf(-1, 4),
     )
     .unwrap();
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_some());
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.bytes_used(), g4_stream.len());
-    assert!(dec.bytes_consumed() >= dec.bytes_used());
+    assert!(dec.bytes_loaded() >= dec.bytes_used());
 }

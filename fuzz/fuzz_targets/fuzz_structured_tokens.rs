@@ -1,12 +1,11 @@
 #![no_main]
 use arbitrary::{Arbitrary, Unstructured};
-use fax::decoder::{pels, DecodeStatus};
 use fax::maps::{black, mode, white, Mode, EOL};
 use fax::unified::{
-    decode, decode_slice, pack_row, DecodeOptions, Decoder, EncodingMode, Error, Limits, StopCheck,
-    StopReason,
+    decode, decode_slice, pack_row, pels, Color, DecodeOptions, Decoder, EncodingMode, Error,
+    Limits, StopCheck, StopReason, TailBits, Termination,
 };
-use fax::{Bits, Color};
+use fax::Bits;
 use hayro_ccitt::{
     DecodeSettings, Decoder as HayroDecoder, DecoderContext, EncodingMode as HayroMode,
 };
@@ -208,6 +207,187 @@ fn encode_tokens(tokens: &[Token], truncate_tail_bits: u8, msb_first: bool) -> V
     bytes
 }
 
+/// Check (on the rare mismatch slow path only) whether `stream` decoded as a
+/// 2D stream produces a duplicate `[x, x]` zero-length transition pair before
+/// `row_limit`. On those streams, `fax::unified` deliberately follows `libtiff`
+/// run-based reference-line parity while `hayro-ccitt` uses pixel-canonical
+/// reference lines, so the two oracles intentionally diverge on subsequent rows.
+fn stream_has_2d_zero_run(
+    stream: &[u8],
+    width: u32,
+    row_limit: usize,
+    is_g3_2d: bool,
+    byte_aligned: bool,
+) -> bool {
+    use fax::{BitReader, ByteReader};
+
+    let mut r = ByteReader::new(stream.iter().copied().map(Ok::<u8, Infallible>)).unwrap();
+    let mut reference: Vec<u32> = Vec::new();
+    let mut current: Vec<u32> = Vec::new();
+
+    for y in 0..row_limit {
+        if y > 0 && byte_aligned {
+            let rem = r.bits_to_byte_boundary();
+            if rem > 0 && r.consume(rem).is_err() {
+                return false;
+            }
+        }
+        // Skip optional EOL if present (`>= 9` leading zeros -> scan to `1`).
+        while r.peek(9) == Some(0) {
+            let mut zeros = 0u32;
+            loop {
+                match r.peek(1) {
+                    Some(0) => {
+                        let _ = r.consume(1);
+                        zeros += 1;
+                    }
+                    Some(1) => {
+                        let _ = r.consume(1);
+                        if zeros < 11 {
+                            return false;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        current.clear();
+        if is_g3_2d {
+            let Some(tag) = r.peek(1) else {
+                return false;
+            };
+            if r.consume(1).is_err() {
+                return false;
+            }
+            if tag == 1 {
+                let mut a0 = 0u32;
+                let mut cb = false;
+                while a0 < width {
+                    let mut sum = 0u32;
+                    loop {
+                        let Some(v) = (if cb {
+                            black::decode(&mut r)
+                        } else {
+                            white::decode(&mut r)
+                        }) else {
+                            return false;
+                        };
+                        let Some(next) = sum.checked_add(u32::from(v)) else {
+                            return false;
+                        };
+                        sum = next;
+                        if v < 64 {
+                            break;
+                        }
+                    }
+                    a0 = a0.saturating_add(sum);
+                    if a0 < width {
+                        current.push(a0);
+                    }
+                    cb = !cb;
+                }
+                std::mem::swap(&mut reference, &mut current);
+                continue;
+            }
+        }
+        let mut a0 = 0u32;
+        let mut color_black = false;
+        let mut sor = true;
+        let mut ref_idx = 0usize;
+        while a0 < width {
+            let Some(m) = mode::decode(&mut r) else {
+                return false;
+            };
+            let find_b1 = |ref_idx: &mut usize, a0: u32, cb: bool, sor: bool| -> usize {
+                if sor {
+                    return 0;
+                }
+                while *ref_idx < reference.len() && reference[*ref_idx] <= a0 {
+                    *ref_idx += 1;
+                }
+                let want = usize::from(cb);
+                *ref_idx + ((*ref_idx ^ want) & 1)
+            };
+            match m {
+                Mode::Pass => {
+                    let b1_idx = find_b1(&mut ref_idx, a0, color_black, sor);
+                    sor = false;
+                    let Some(&b2) = reference.get(b1_idx + 1) else {
+                        return false;
+                    };
+                    a0 = b2;
+                    ref_idx = b1_idx + 2;
+                }
+                Mode::Vertical(d) => {
+                    let b1_idx = find_b1(&mut ref_idx, a0, color_black, sor);
+                    let b1 = reference.get(b1_idx).copied().unwrap_or(width);
+                    let Some(a1) = b1.checked_add_signed(i32::from(d)) else {
+                        return false;
+                    };
+                    if a1 == a0 && !sor && current.last() == Some(&a1) {
+                        return true;
+                    }
+                    sor = false;
+                    if a1 < width {
+                        current.push(a1);
+                    }
+                    a0 = a1;
+                    color_black = !color_black;
+                    if d > 0 {
+                        ref_idx = (b1_idx + 1).min(reference.len());
+                    } else {
+                        ref_idx = b1_idx.min(reference.len());
+                        while ref_idx > 0 && reference[ref_idx - 1] > a1 {
+                            ref_idx -= 1;
+                        }
+                    }
+                }
+                Mode::Horizontal => {
+                    let mut read_run = |cb: bool| -> Option<u32> {
+                        let mut sum = 0u32;
+                        loop {
+                            let v = if cb {
+                                black::decode(&mut r)?
+                            } else {
+                                white::decode(&mut r)?
+                            };
+                            sum = sum.checked_add(u32::from(v))?;
+                            if v < 64 {
+                                return Some(sum);
+                            }
+                        }
+                    };
+                    let Some(r1) = read_run(color_black) else {
+                        return false;
+                    };
+                    let Some(r2) = read_run(!color_black) else {
+                        return false;
+                    };
+                    if (sor && r1 == 0 && r2 == 0)
+                        || (!sor && r1 == 0 && current.last() == Some(&a0))
+                    {
+                        return true;
+                    }
+                    let a1 = a0 + r1;
+                    let a2 = a1 + r2;
+                    if a1 < width {
+                        current.push(a1);
+                    }
+                    if a2 < width {
+                        current.push(a2);
+                    }
+                    a0 = a2;
+                    sor = false;
+                }
+                _ => return false,
+            }
+        }
+        std::mem::swap(&mut reference, &mut current);
+    }
+    false
+}
+
 struct HayroCollector {
     rows: Vec<Vec<u32>>,
     max_rows: usize,
@@ -259,30 +439,43 @@ fuzz_target!(|data: &[u8]| {
     let max_rows_cap: u64 = if width <= 4096 { 128 } else { 4 };
     let max_pixels = u64::from(width).saturating_mul(max_rows_cap);
 
-    let mut opts = DecodeOptions::new(encoding, width, rows);
-    opts.end_of_line = case.end_of_line;
-    opts.rows_are_byte_aligned = case.rows_are_byte_aligned;
-    opts.end_of_block = case.end_of_block;
-    opts.allow_eof = case.allow_eof;
-    opts.black_is_1 = case.black_is_1;
-    opts.msb_first = case.msb_first;
-    opts.damaged_rows_before_error = if case.damaged_max {
-        u32::MAX
+    let termination = if case.end_of_block {
+        Termination::Marker
+    } else if let Some(h) = rows {
+        Termination::Height(h)
     } else {
-        u32::from(case.damaged_rows_before_error % 12)
+        Termination::Eof
     };
-    opts.limits = Some(Limits::new(Some(max_pixels), max_input_bytes));
+    let tail_bits = if (case.mode & 0x80) != 0 {
+        TailBits::Zero
+    } else {
+        TailBits::White
+    };
+    let mut opts = DecodeOptions::new(encoding, width)
+        .with_termination(termination)
+        .with_end_of_line(case.end_of_line)
+        .with_byte_aligned(case.rows_are_byte_aligned)
+        .with_allow_eof(case.allow_eof)
+        .with_black_is_1(case.black_is_1)
+        .with_tail_bits(tail_bits)
+        .with_msb_first(case.msb_first)
+        .with_damaged_rows_before_error(if case.damaged_max {
+            u32::MAX
+        } else {
+            u32::from(case.damaged_rows_before_error % 12)
+        })
+        .with_limits(Some(Limits::new(Some(max_pixels), max_input_bytes)));
 
     if let Some(after) = case.stop_after {
         let limit = usize::from(after % 16);
         let counter = Arc::new(AtomicUsize::new(0));
-        opts.stop = StopCheck::new(move || {
+        opts = opts.with_stop(StopCheck::new(move || {
             if counter.fetch_add(1, Ordering::Relaxed) >= limit {
                 Err(StopReason::Cancelled)
             } else {
                 Ok(())
             }
-        });
+        }));
     }
 
     let mut decoded_rows: Vec<Vec<u32>> = Vec::new();
@@ -305,49 +498,54 @@ fuzz_target!(|data: &[u8]| {
                     steps <= max_rows_cap + 2,
                     "decoder failed to halt within pixel budget (steps={steps})"
                 );
-                match dec.advance() {
-                    Ok(DecodeStatus::Incomplete) => {
-                        let t = dec.transitions();
+                match dec.next_row() {
+                    Ok(Some(row)) => {
+                        let t = row.transitions();
                         assert!(
                             t.iter().all(|&p| p < width) && t.windows(2).all(|w| w[0] < w[1]),
                             "non-canonical transitions {:?} at width {}",
                             t,
                             width
                         );
-                        assert!(dec.bytes_used() <= dec.bytes_consumed());
                         if width <= 4096 {
-                            let row_bytes = ((u64::from(width) + 7) / 8) as usize;
+                            let row_bytes = row.packed_len();
                             let mut packed = vec![0u8; row_bytes];
-                            dec.pack_row(&mut packed);
-                            // Verify pack_row bit-for-bit against pels()!
+                            row.pack(&mut packed);
+                            // Verify Row::pack bit-for-bit against pels()!
                             let mut x = 0usize;
                             for color in pels(t, width) {
                                 let bit = (packed[x >> 3] >> (7 - (x & 7))) & 1;
-                                let expected = match (color, opts.black_is_1) {
+                                let expected = match (color, opts.black_is_1()) {
                                     (Color::Black, true) | (Color::White, false) => 1,
                                     (Color::Black, false) | (Color::White, true) => 0,
                                 };
-                                assert_eq!(bit, expected, "pack_row mismatch at x={x}");
+                                assert_eq!(bit, expected, "Row::pack mismatch at x={x}");
                                 x += 1;
                             }
-                            // Verify unused tail bits are white.
-                            let white_bit = u8::from(!opts.black_is_1);
+                            // Verify unused tail bits match TailBits policy.
+                            let expected_tail = match opts.tail_bits() {
+                                TailBits::White => u8::from(!opts.black_is_1()),
+                                TailBits::Zero => 0,
+                                _ => unreachable!(),
+                            };
                             for pad_x in (width as usize)..(row_bytes * 8) {
                                 let bit = (packed[pad_x >> 3] >> (7 - (pad_x & 7))) & 1;
-                                assert_eq!(bit, white_bit, "pack_row tail pad mismatch");
+                                assert_eq!(bit, expected_tail, "Row::pack tail pad mismatch");
                             }
                         }
-                        decoded_rows.push(t.to_vec());
+                        let saved = t.to_vec();
+                        assert!(dec.bytes_used() <= dec.bytes_loaded());
+                        decoded_rows.push(saved);
                     }
-                    Ok(DecodeStatus::End) => break,
+                    Ok(None) => break,
                     Err(Error::Stopped(reason)) => {
                         stopped_reason = Some(reason);
                         let lines_at_stop = dec.lines_decoded();
-                        let bytes_at_stop = dec.bytes_consumed();
+                        let bytes_at_stop = dec.bytes_loaded();
                         // Verify terminal stop latch.
-                        assert!(matches!(dec.advance(), Err(Error::Stopped(r)) if r == reason));
+                        assert!(matches!(dec.next_row(), Err(Error::Stopped(r)) if r == reason));
                         assert_eq!(dec.lines_decoded(), lines_at_stop);
-                        assert_eq!(dec.bytes_consumed(), bytes_at_stop);
+                        assert_eq!(dec.bytes_loaded(), bytes_at_stop);
                         ok = false;
                         break;
                     }
@@ -357,16 +555,16 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
-            // Exact iterator-advance accounting: bytes_consumed() must always
+            // Exact iterator-advance accounting: bytes_loaded() must always
             // match actual bytes pulled from the iterator (no probe undercount).
-            assert_eq!(dec.bytes_consumed(), pulled.load(Ordering::Relaxed));
+            assert_eq!(dec.bytes_loaded(), pulled.load(Ordering::Relaxed));
             if let Some(lim) = max_input_bytes {
                 // allow_eof permits at most 1 documented EOF-probe byte past lim.
-                assert!(dec.bytes_consumed() <= lim + usize::from(opts.allow_eof));
+                assert!(dec.bytes_loaded() <= lim + usize::from(opts.allow_eof()));
             }
             if ok {
-                assert!(dec.damaged_rows() <= opts.damaged_rows_before_error);
-                assert!(dec.bytes_used() <= dec.bytes_consumed());
+                assert!(dec.damaged_rows() <= opts.damaged_rows_before_error());
+                assert!(dec.bytes_used() <= dec.bytes_loaded());
                 iter_bytes_used = dec.bytes_used();
                 iter_damaged = dec.damaged_rows();
             }
@@ -398,11 +596,11 @@ fuzz_target!(|data: &[u8]| {
                 Ok(mut sdec) => {
                     let mut ok = true;
                     loop {
-                        match sdec.advance() {
-                            Ok(DecodeStatus::Incomplete) => {
-                                slice_rows.push(sdec.transitions().to_vec());
+                        match sdec.next_row() {
+                            Ok(Some(row)) => {
+                                slice_rows.push(row.transitions().to_vec());
                             }
-                            Ok(DecodeStatus::End) => break,
+                            Ok(None) => break,
                             Err(_) => {
                                 ok = false;
                                 break;
@@ -410,9 +608,9 @@ fuzz_target!(|data: &[u8]| {
                         }
                     }
                     if let Some(lim) = max_input_bytes {
-                        assert!(sdec.bytes_consumed() <= lim + usize::from(opts.allow_eof));
+                        assert!(sdec.bytes_loaded() <= lim + usize::from(opts.allow_eof()));
                     }
-                    assert!(sdec.bytes_consumed() <= stream.len());
+                    assert!(sdec.bytes_loaded() <= stream.len());
                     (ok, sdec.bytes_used(), sdec.damaged_rows())
                 }
                 Err(_) => (false, 0, 0),
@@ -440,11 +638,11 @@ fuzz_target!(|data: &[u8]| {
     // Differential parity against hayro-ccitt on mutually supported strict modes.
     let hayro_ok_mode = case.msb_first
         && width <= 4096
-        && opts.damaged_rows_before_error == 0
+        && opts.damaged_rows_before_error() == 0
         && stopped_reason.is_none()
         && max_input_bytes.map_or(true, |m| m >= stream.len())
-        && !(encoding == EncodingMode::Group4 && opts.end_of_line)
-        && !(opts.end_of_line && opts.rows_are_byte_aligned);
+        && !(encoding == EncodingMode::Group4 && opts.end_of_line())
+        && !(opts.end_of_line() && opts.is_byte_aligned());
     if iter_ok && hayro_ok_mode {
         let hayro_mode = match encoding {
             EncodingMode::Group4 => HayroMode::Group4,
@@ -455,9 +653,9 @@ fuzz_target!(|data: &[u8]| {
         let settings = DecodeSettings {
             columns: width,
             rows: rows.unwrap_or(max_rows_cap as u32),
-            end_of_block: opts.end_of_block,
-            end_of_line: opts.end_of_line,
-            rows_are_byte_aligned: opts.rows_are_byte_aligned,
+            end_of_block: matches!(opts.termination(), Termination::Marker),
+            end_of_line: opts.end_of_line(),
+            rows_are_byte_aligned: opts.is_byte_aligned(),
             encoding: hayro_mode,
             strict: true,
         };
@@ -469,12 +667,33 @@ fuzz_target!(|data: &[u8]| {
         };
         if hayro_ccitt::decode(&stream, &mut col, &mut ctx).is_ok() && !col.overflowed {
             let common = decoded_rows.len().min(col.rows.len());
-            assert_eq!(
-                &decoded_rows[..common],
-                &col.rows[..common],
-                "structured token diff mismatch vs hayro-ccitt (opts={:?})",
-                opts
-            );
+            if decoded_rows[..common] != col.rows[..common] {
+                let first_diff = decoded_rows[..common]
+                    .iter()
+                    .zip(&col.rows[..common])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                // Ignore only proven libtiff-vs-hayro reference-line divergence
+                // on a row after a tolerated `[x, x]` zero-length 2D run.
+                let is_known_zero_run_ref_diff = encoding != EncodingMode::Group3_1D
+                    && first_diff > 0
+                    && stream_has_2d_zero_run(
+                        &stream,
+                        width,
+                        first_diff,
+                        encoding == EncodingMode::Group3_2D,
+                        opts.is_byte_aligned(),
+                    );
+                if !is_known_zero_run_ref_diff {
+                    assert_eq!(
+                        &decoded_rows[..common],
+                        &col.rows[..common],
+                        "structured token diff mismatch vs hayro-ccitt (opts={:?}, stream={:02x?})",
+                        opts,
+                        stream
+                    );
+                }
+            }
         }
     }
 

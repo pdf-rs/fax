@@ -1,9 +1,8 @@
 #![allow(dead_code)]
 
-use fax::decoder::{pels, DecodeStatus};
 use fax::encoder::Encoder;
 use fax::maps::{black, white, EOL as EOL_BITS};
-use fax::unified::{decode, pack_row, DecodeOptions, Decoder};
+use fax::unified::{decode, pack_row_with_tail, pels, DecodeOptions, Decoder};
 use fax::{
     BitWriter, Bits,
     Color::{self, Black, White},
@@ -85,8 +84,9 @@ pub fn render_pbm(transitions: &[u32], width: u32, pbm: &mut Vec<u8>) {
 }
 
 pub fn decode_packed_all(data: &[u8], opts: DecodeOptions) -> (u32, Vec<u8>) {
-    let width = opts.columns;
-    let black_is_1 = opts.black_is_1;
+    let width = opts.columns();
+    let black_is_1 = opts.black_is_1();
+    let tail_bits = opts.tail_bits();
     let row_bytes = ((u64::from(width) + 7) / 8) as usize;
 
     let mut via_stream = Vec::new();
@@ -94,20 +94,20 @@ pub fn decode_packed_all(data: &[u8], opts: DecodeOptions) -> (u32, Vec<u8>) {
     let mut dec =
         Decoder::new(data.iter().copied().map(Ok::<_, Infallible>), opts.clone()).unwrap();
     let mut count = 0u32;
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        let t = dec.transitions();
+    while let Some(row) = dec.next_row().unwrap() {
+        let t = row.transitions();
         assert!(t.iter().all(|&x| x < width) && t.windows(2).all(|w| w[0] < w[1]));
-        dec.pack_row(&mut row_buf);
+        row.pack(&mut row_buf);
         via_stream.extend_from_slice(&row_buf);
         count += 1;
     }
-    assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+    assert!(dec.next_row().unwrap().is_none());
     assert_eq!(dec.lines_decoded(), count);
 
     let mut via_cb = Vec::new();
     let mut cb_count = 0u32;
     decode(data.iter().copied(), opts, |t| {
-        pack_row(t, width, black_is_1, &mut row_buf);
+        pack_row_with_tail(t, width, black_is_1, tail_bits, &mut row_buf);
         via_cb.extend_from_slice(&row_buf);
         cb_count += 1;
     })
@@ -119,16 +119,16 @@ pub fn decode_packed_all(data: &[u8], opts: DecodeOptions) -> (u32, Vec<u8>) {
 }
 
 pub fn decode_pbm_sha256(data: &[u8], opts: DecodeOptions) -> (u32, String) {
-    let width = opts.columns;
+    let width = opts.columns();
     let row_bytes = ((u64::from(width) + 7) / 8) as usize;
     let mut body = Vec::new();
     let mut row_buf = vec![0u8; row_bytes];
-    let mut dec = Decoder::new(data.iter().copied().map(Ok::<_, Infallible>), opts).unwrap();
+    let mut dec = Decoder::from_slice(data, opts).unwrap();
     let mut rows = 0u32;
-    while let DecodeStatus::Incomplete = dec.advance().unwrap() {
-        let t = dec.transitions();
+    while let Some(row) = dec.next_row().unwrap() {
+        let t = row.transitions();
         assert!(t.iter().all(|&x| x < width) && t.windows(2).all(|w| w[0] < w[1]));
-        dec.pack_row(&mut row_buf);
+        row.pack(&mut row_buf);
         body.extend_from_slice(&row_buf);
         rows += 1;
     }

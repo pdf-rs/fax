@@ -11,9 +11,8 @@ mod common;
 use common::{
     decode_packed_all, decode_pbm_sha256, read_hex_fixture, render_pbm, sha256_hex, unhex,
 };
-use fax::decoder::pels;
-use fax::unified::{decode, DecodeOptions, EncodingMode, Error, Limits};
-use fax::{BitWriter, Bits, Color, VecWriter};
+use fax::unified::{decode, pels, Color, DecodeOptions, EncodingMode, Error, Limits, Termination};
+use fax::{BitWriter, Bits, VecWriter};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -74,14 +73,14 @@ fn try_decode_tiff(path: &Path) -> Result<(u32, u32, Vec<Vec<u32>>), String> {
     let (strip, width, height, compression, t4_options, fill_order_lsb) =
         read_ccitt_tiff(path).ok_or_else(|| format!("failed to read TIFF: {}", path.display()))?;
 
-    let mut opts = match compression {
+    let opts = match compression {
         4 => DecodeOptions::tiff_group4(width, height),
         3 => DecodeOptions::tiff_group3(width, height, t4_options)
             .map_err(|e| format!("invalid T4Options {}: {}", t4_options, e))?,
         2 => DecodeOptions::tiff_rle(width, height),
         _ => return Err(format!("unsupported compression: {}", compression)),
-    };
-    opts.msb_first = !fill_order_lsb;
+    }
+    .with_msb_first(!fill_order_lsb);
 
     let mut lines = Vec::new();
     decode(strip.iter().copied(), opts, |t| lines.push(t.to_vec())).map_err(|e| {
@@ -105,8 +104,7 @@ fn pillow_g4_fillorder_lsb() {
     assert_eq!(compression, 4);
     assert!(fill_order_lsb);
 
-    let mut opts = DecodeOptions::tiff_group4(width, height);
-    opts.msb_first = false;
+    let opts = DecodeOptions::tiff_group4(width, height).with_msb_first(false);
 
     let mut pbm = Vec::new();
     write!(pbm, "P4\n{} {}\n", width, height).unwrap();
@@ -206,8 +204,7 @@ fn pillow_g3_no_eol() {
         read_ccitt_tiff(&path).unwrap();
     assert_eq!(compression, 2, "expected CCITT RLE (compression=2)");
 
-    let mut opts = DecodeOptions::tiff_rle(width, height);
-    opts.msb_first = !fill_order_lsb;
+    let opts = DecodeOptions::tiff_rle(width, height).with_msb_first(!fill_order_lsb);
 
     let mut pbm = Vec::new();
     write!(pbm, "P4\n{} {}\n", width, height).unwrap();
@@ -372,10 +369,11 @@ fn libtiff_pillow_imagemagick_real_strips_19x6() {
 
     for (name, fixture, base_opts, msb_first) in cases {
         let strip = read_hex_fixture(fixture);
-        let mut opts = base_opts.clone();
-        opts.msb_first = *msb_first;
-        opts.black_is_1 = false;
-        opts.limits = Some(Limits::new(Some(19 * 6), Some(strip.len())));
+        let opts = base_opts
+            .clone()
+            .with_msb_first(*msb_first)
+            .with_black_is_1(false)
+            .with_limits(Some(Limits::new(Some(19 * 6), Some(strip.len()))));
         let (rows, packed) = decode_packed_all(&strip, opts);
         assert_eq!(rows, 6, "{}: row count", name);
         assert_eq!(mask_19(&packed), expected_top19, "{}: pixel mismatch", name);
@@ -401,9 +399,9 @@ fn go_ccitt_full_corpus_variants() {
             true,
         ),
     ] {
-        let mut opts = DecodeOptions::new(encoding, 153, Some(55));
-        opts.rows_are_byte_aligned = aligned;
-        opts.black_is_1 = true;
+        let opts = DecodeOptions::new(encoding, 153)
+            .with_byte_aligned(aligned)
+            .with_black_is_1(true);
         let (rows, hash) = decode_pbm_sha256(data, opts);
         assert_eq!(rows, 55, "{}", name);
         assert_eq!(hash, GO_GOPHER_NORMAL_SHA256, "{}", name);
@@ -413,14 +411,14 @@ fn go_ccitt_full_corpus_variants() {
     let mut g4_pels: Vec<Vec<Color>> = Vec::new();
     decode(
         g4.iter().copied(),
-        DecodeOptions::new(EncodingMode::Group4, 153, Some(55)),
+        DecodeOptions::new(EncodingMode::Group4, 153),
         |t| g4_pels.push(pels(t, 153).collect()),
     )
     .unwrap();
     let mut g3_pels: Vec<Vec<Color>> = Vec::new();
     decode(
         g3.iter().copied(),
-        DecodeOptions::new(EncodingMode::Group3_1D, 153, Some(55)),
+        DecodeOptions::new(EncodingMode::Group3_1D, 153),
         |t| g3_pels.push(pels(t, 153).collect()),
     )
     .unwrap();
@@ -451,10 +449,10 @@ fn go_ccitt_full_corpus_variants() {
         ),
     ] {
         let data = read_hex_fixture(fixture);
-        let mut opts = DecodeOptions::pdf(k, 153);
-        opts.end_of_line = eol;
-        opts.rows_are_byte_aligned = align;
-        opts.black_is_1 = true;
+        let opts = DecodeOptions::pdf(k, 153)
+            .with_end_of_line(eol)
+            .with_byte_aligned(align)
+            .with_black_is_1(true);
         let (rows, hash) = decode_pbm_sha256(&data, opts);
         assert_eq!(rows, 55, "{}", name);
         assert_eq!(hash, GO_GOPHER_INVERTED_SHA256, "{}", name);
@@ -476,18 +474,17 @@ fn go_ccitt_full_corpus_variants() {
         ),
     ] {
         let data = read_hex_fixture(fixture);
-        let mut pdf_eob = DecodeOptions::pdf(k, 153);
-        pdf_eob.end_of_line = eol;
-        pdf_eob.black_is_1 = true;
+        let pdf_eob = DecodeOptions::pdf(k, 153)
+            .with_end_of_line(eol)
+            .with_black_is_1(true);
         let (rows, hash) = decode_pbm_sha256(&data, pdf_eob);
         assert_eq!(rows, 55, "{} pdf EOB=true", name);
         assert_eq!(hash, GO_GOPHER_NORMAL_SHA256, "{} pdf EOB=true", name);
 
-        let mut pdf_eof = DecodeOptions::pdf(k, 153);
-        pdf_eof.end_of_line = eol;
-        pdf_eof.end_of_block = false;
-        pdf_eof.rows = None;
-        pdf_eof.black_is_1 = true;
+        let pdf_eof = DecodeOptions::pdf(k, 153)
+            .with_end_of_line(eol)
+            .with_termination(Termination::Eof)
+            .with_black_is_1(true);
         let (rows, hash) = decode_pbm_sha256(&data, pdf_eof);
         assert_eq!(rows, 55, "{} pdf Rows=0", name);
         assert_eq!(hash, GO_GOPHER_NORMAL_SHA256, "{} pdf Rows=0", name);
@@ -509,11 +506,10 @@ fn go_ccitt_full_corpus_variants() {
         ),
     ] {
         let data = read_hex_fixture(fixture);
-        let mut opts = DecodeOptions::pdf(k, 153);
-        opts.end_of_line = eol;
-        opts.end_of_block = false;
-        opts.rows = Some(55);
-        opts.black_is_1 = true;
+        let opts = DecodeOptions::pdf(k, 153)
+            .with_end_of_line(eol)
+            .with_height(55)
+            .with_black_is_1(true);
         let (rows, hash) = decode_pbm_sha256(&data, opts);
         assert_eq!(rows, 55, "{}", name);
         assert_eq!(hash, GO_GOPHER_NORMAL_SHA256, "{}", name);
@@ -556,14 +552,13 @@ fn libtiff_g3_minimal() {
         .unwrap() as usize;
     let strip = &TIFF[off..off + len];
 
-    let strict_opts = DecodeOptions::new(EncodingMode::Group3_1D, width, Some(height));
+    let strict_opts = DecodeOptions::new(EncodingMode::Group3_1D, width);
     assert!(matches!(
         decode(strip.iter().copied(), strict_opts, |_| {}),
         Err(Error::Invalid)
     ));
 
-    let mut opts = DecodeOptions::new(EncodingMode::Group3_1D, width, Some(height));
-    opts.end_of_block = false;
+    let opts = DecodeOptions::new(EncodingMode::Group3_1D, width).with_height(height);
     let mut pbm = Vec::new();
     let mut lines = Vec::new();
     decode(strip.iter().copied(), opts, |t| {
@@ -638,11 +633,7 @@ fn unified_errors_match_libtiff_hashes() {
             }
         };
         let data = std::fs::read(&path).unwrap();
-        let opts = DecodeOptions::new(
-            EncodingMode::Group4,
-            reference.width,
-            Some(reference.height),
-        );
+        let opts = DecodeOptions::new(EncodingMode::Group4, reference.width);
         let mut pbm = Vec::new();
         write!(pbm, "P4\n{} {}\n", reference.width, reference.height).unwrap();
         let mut decoded_rows = 0u32;
@@ -731,11 +722,7 @@ fn unified_files_match_libtiff_hashes() {
             }
         };
 
-        let opts = DecodeOptions::new(
-            EncodingMode::Group4,
-            reference.width,
-            Some(reference.height),
-        );
+        let opts = DecodeOptions::new(EncodingMode::Group4, reference.width);
         let mut pbm = Vec::new();
         write!(pbm, "P4\n{} {}\n", reference.width, reference.height).unwrap();
         let mut decoded_rows = 0u32;

@@ -5,10 +5,11 @@ mod common;
 use common::{
     pack_bits as pack, EOL, MH1 as MH_FIRST, MH2 as MH_SECOND, MMR1 as MMR_FIRST, MR2 as MR_SECOND,
 };
-use fax::decoder::{pels, DecodeStatus};
-use fax::unified::{decode, DecodeOptions, Decoder, EncodingMode, Error, Limits};
-use fax::Color::{self, Black, White};
+use fax::unified::{
+    decode, pels, Color, DecodeOptions, Decoder, EncodingMode, Error, Limits, TailBits, Termination,
+};
 use std::convert::Infallible;
+use Color::{Black, White};
 
 const WIDTH: u32 = 4;
 const ROWS: [[Color; 4]; 2] = [[White, White, Black, Black], [White, White, White, Black]];
@@ -24,14 +25,11 @@ fn assert_rows(data: &[u8], options: DecodeOptions) {
     let input = data.iter().copied().map(Ok::<_, Infallible>);
     let mut stream = Decoder::new(input, options).unwrap();
     for expected in ROWS {
-        assert_eq!(stream.advance().unwrap(), DecodeStatus::Incomplete);
-        assert_eq!(
-            pels(stream.transitions(), WIDTH).collect::<Vec<_>>(),
-            expected
-        );
+        let row = stream.next_row().unwrap().expect("expected row");
+        assert_eq!(row.pels().collect::<Vec<_>>(), expected);
     }
-    assert_eq!(stream.advance().unwrap(), DecodeStatus::End);
-    assert_eq!(stream.advance().unwrap(), DecodeStatus::End);
+    assert!(stream.next_row().unwrap().is_none());
+    assert!(stream.next_row().unwrap().is_none());
     assert_eq!(stream.lines_decoded(), ROWS.len() as u32);
 }
 
@@ -39,7 +37,7 @@ mod pdf {
     use super::*;
 
     #[test]
-    fn end_of_block_overrides_rows_for_each_k_mode() {
+    fn marker_termination_decodes_until_eob_for_each_k_mode() {
         let rtc = [EOL; 6].concat();
         let mr_rtc = [EOL, "1"].repeat(6).concat();
         for (encoding, data) in [
@@ -56,11 +54,11 @@ mod pdf {
                 pack(&[EOL, "1", MH_FIRST, EOL, "0", MR_SECOND, &mr_rtc]),
             ),
         ] {
-            for rows_hint in [None, Some(1), Some(2), Some(3)] {
-                let mut options = DecodeOptions::new(encoding, WIDTH, rows_hint);
-                options.limits = Some(Limits::new(Some(u64::from(WIDTH) * 2), Some(data.len())));
-                assert_rows(&data, options);
-            }
+            let options = DecodeOptions::new(encoding, WIDTH).with_limits(Some(Limits::new(
+                Some(u64::from(WIDTH) * 2),
+                Some(data.len()),
+            )));
+            assert_rows(&data, options);
         }
     }
 
@@ -83,8 +81,8 @@ mod pdf {
                 "000", EOL, "1", MH_FIRST, "00000", EOL, "0", MR_SECOND, "0000", &rtc,
             ]),
         ] {
-            let mut options = DecodeOptions::new(EncodingMode::Group3_2D, WIDTH, None);
-            options.rows_are_byte_aligned = true;
+            let options =
+                DecodeOptions::new(EncodingMode::Group3_2D, WIDTH).with_byte_aligned(true);
             assert_rows(&data, options);
         }
     }
@@ -93,8 +91,7 @@ mod pdf {
     fn byte_aligned_group4_rows_with_eofb_at_either_boundary() {
         for fill in ["", "0000"] {
             let data = pack(&[MMR_FIRST, "0", MR_SECOND, fill, EOL, EOL]);
-            let mut options = DecodeOptions::new(EncodingMode::Group4, WIDTH, None);
-            options.rows_are_byte_aligned = true;
+            let options = DecodeOptions::new(EncodingMode::Group4, WIDTH).with_byte_aligned(true);
             assert_rows(&data, options);
         }
     }
@@ -102,7 +99,7 @@ mod pdf {
     #[test]
     fn group4_eofb_requires_consecutive_eols() {
         let data = pack(&[MMR_FIRST, MR_SECOND, EOL, "0", EOL]);
-        let options = DecodeOptions::new(EncodingMode::Group4, WIDTH, None);
+        let options = DecodeOptions::new(EncodingMode::Group4, WIDTH);
         assert!(matches!(
             decode(data.into_iter(), options, |_| {}),
             Err(Error::Invalid)
@@ -112,7 +109,7 @@ mod pdf {
     #[test]
     fn mixed_group3_rtc_requires_the_sixth_tag() {
         let five_pairs = [EOL, "1"].repeat(5).concat();
-        let options = DecodeOptions::new(EncodingMode::Group3_2D, WIDTH, None);
+        let options = DecodeOptions::new(EncodingMode::Group3_2D, WIDTH);
         let complete = pack(&[EOL, "1", MH_FIRST, &five_pairs, EOL, "1"]);
         let mut rows = Vec::new();
         decode(complete.into_iter(), options.clone(), |changes| {
@@ -136,9 +133,9 @@ mod pdf {
     #[test]
     fn known_height_group3_without_eol_or_rtc() {
         let data = pack(&[MH_FIRST, MH_SECOND]);
-        let mut options = DecodeOptions::new(EncodingMode::Group3_1D, WIDTH, Some(2));
-        options.end_of_line = false;
-        options.end_of_block = false;
+        let options = DecodeOptions::new(EncodingMode::Group3_1D, WIDTH)
+            .with_height(2)
+            .with_end_of_line(false);
         assert_rows(&data, options);
     }
 
@@ -146,12 +143,11 @@ mod pdf {
     fn optional_eols_accepted_when_end_of_line_is_false() {
         let rtc = [EOL; 6].concat();
         let data = pack(&[EOL, MH_FIRST, EOL, MH_SECOND, &rtc]);
-        let mut options = DecodeOptions::new(EncodingMode::Group3_1D, WIDTH, None);
+        let options = DecodeOptions::new(EncodingMode::Group3_1D, WIDTH);
         assert_rows(&data, options.clone());
 
         // ISO 32000-1 EndOfLine=false accepts optional EOLs and RTC markers.
-        options.end_of_line = false;
-        assert_rows(&data, options);
+        assert_rows(&data, options.with_end_of_line(false));
     }
 }
 
@@ -204,12 +200,15 @@ mod tiff {
                 } else {
                     data.iter().map(|byte| byte.reverse_bits()).collect()
                 };
-                let mut options = DecodeOptions::new(encoding, WIDTH, Some(2));
-                options.end_of_block = false;
-                options.end_of_line = has_eol;
-                options.rows_are_byte_aligned = aligned;
-                options.msb_first = msb_first;
-                options.limits = Some(Limits::new(Some(u64::from(WIDTH) * 2), Some(strip.len())));
+                let options = DecodeOptions::new(encoding, WIDTH)
+                    .with_height(2)
+                    .with_end_of_line(has_eol)
+                    .with_byte_aligned(aligned)
+                    .with_msb_first(msb_first)
+                    .with_limits(Some(Limits::new(
+                        Some(u64::from(WIDTH) * 2),
+                        Some(strip.len()),
+                    )));
                 assert_rows(&strip, options);
             }
         }
@@ -218,8 +217,7 @@ mod tiff {
     #[test]
     fn height_delimited_group4_requires_the_configured_rows() {
         let data = pack(&[MMR_FIRST, MR_SECOND]);
-        let mut options = DecodeOptions::new(EncodingMode::Group4, WIDTH, Some(3));
-        options.end_of_block = false;
+        let options = DecodeOptions::new(EncodingMode::Group4, WIDTH).with_height(3);
         let mut lines = Vec::new();
         let result = decode(data.into_iter(), options, |changes| {
             lines.push(pels(changes, WIDTH).collect::<Vec<_>>());
@@ -232,8 +230,8 @@ mod tiff {
     fn group4_geometry_error_at_the_exact_byte_limit() {
         // H(white run 2, black run 4) exceeds the declared width of four.
         let data = pack(&["001", "0111", "011"]);
-        let mut options = DecodeOptions::tiff_group4(WIDTH, 1);
-        options.limits = Some(Limits::new(Some(u64::from(WIDTH)), Some(data.len())));
+        let options = DecodeOptions::tiff_group4(WIDTH, 1)
+            .with_limits(Some(Limits::new(Some(u64::from(WIDTH)), Some(data.len()))));
         let result = decode(data.into_iter(), options, |_| panic!("unexpected row"));
         assert!(matches!(result, Err(Error::Invalid)), "{:?}", result);
     }
@@ -308,16 +306,16 @@ mod tiff {
         ];
 
         for (base_opts, expected_encoding, expected_eol, expected_aligned, data) in cases {
-            assert_eq!(base_opts.encoding, expected_encoding);
-            assert_eq!(base_opts.end_of_line, expected_eol);
-            assert_eq!(base_opts.rows_are_byte_aligned, expected_aligned);
-            assert!(!base_opts.end_of_block);
-            assert!(!base_opts.allow_eof);
-            assert!(base_opts.black_is_1);
-            assert!(base_opts.msb_first);
-            assert_eq!(base_opts.damaged_rows_before_error, 0);
-            assert_eq!(base_opts.rows, Some(2));
-            assert_eq!(base_opts.limits, Some(Limits::default()));
+            assert_eq!(base_opts.encoding(), expected_encoding);
+            assert_eq!(base_opts.end_of_line(), expected_eol);
+            assert_eq!(base_opts.is_byte_aligned(), expected_aligned);
+            assert_eq!(base_opts.termination(), Termination::Height(2));
+            assert!(!base_opts.allow_eof());
+            assert!(base_opts.black_is_1());
+            assert_eq!(base_opts.tail_bits(), TailBits::White);
+            assert!(base_opts.msb_first());
+            assert_eq!(base_opts.damaged_rows_before_error(), 0);
+            assert_eq!(base_opts.limits(), Some(&Limits::default()));
 
             for msb_first in [true, false] {
                 let strip: Vec<u8> = if msb_first {
@@ -325,35 +323,42 @@ mod tiff {
                 } else {
                     data.iter().map(|byte| byte.reverse_bits()).collect()
                 };
-                let mut opts = base_opts.clone();
-                opts.msb_first = msb_first;
+                let opts = base_opts.clone().with_msb_first(msb_first);
                 assert_rows(&strip, opts.clone());
 
-                // Verify pack_row uses TIFF WhiteIsZero polarity (0 = white, 1 = black,
+                // Verify Row::pack uses TIFF WhiteIsZero polarity (0 = white, 1 = black,
                 // unused tail bits filled with white = 0).
                 let mut dec =
                     Decoder::new(strip.iter().copied().map(Ok::<u8, Infallible>), opts).unwrap();
                 let mut packed = [0u8; 1];
-                assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-                dec.pack_row(&mut packed);
+                let row0 = dec.next_row().unwrap().expect("row 0");
+                row0.pack(&mut packed);
                 assert_eq!(packed, [0b0011_0000]); // [W, W, B, B]
-                assert_eq!(dec.advance().unwrap(), DecodeStatus::Incomplete);
-                dec.pack_row(&mut packed);
+                let row1 = dec.next_row().unwrap().expect("row 1");
+                row1.pack(&mut packed);
                 assert_eq!(packed, [0b0001_0000]); // [W, W, W, B]
-                assert_eq!(dec.advance().unwrap(), DecodeStatus::End);
+                assert!(dec.next_row().unwrap().is_none());
             }
         }
     }
 
     #[test]
-    fn tiff_group3_rejects_uncompressed_t4_options_bit() {
+    fn tiff_group3_and_group4_reject_uncompressed_options_bit() {
         for t4_options in [0x2, 0x3, 0x6, 0x7, 0x8000_0002] {
             let err = DecodeOptions::tiff_group3(WIDTH, 2, t4_options).unwrap_err();
-            assert!(
-                matches!(err, Error::Unsupported),
-                "t4_options={:#x}",
-                t4_options
-            );
+            assert_eq!(err, Error::Unsupported, "t4_options={:#x}", t4_options);
+            let mapped: Error<std::io::Error> = err.into_error();
+            assert!(matches!(mapped, Error::Unsupported));
+        }
+
+        for t6_options in [0x0, 0xFFFF_FFFC] {
+            let opts = DecodeOptions::tiff_group4_with_options(WIDTH, 2, t6_options).unwrap();
+            assert_eq!(opts.encoding(), EncodingMode::Group4);
+            assert_eq!(opts.termination(), Termination::Height(2));
+        }
+        for t6_options in [0x2, 0x3, 0x8000_0002] {
+            let err = DecodeOptions::tiff_group4_with_options(WIDTH, 2, t6_options).unwrap_err();
+            assert_eq!(err, Error::Unsupported, "t6_options={:#x}", t6_options);
             let mapped: Error<std::io::Error> = err.into_error();
             assert!(matches!(mapped, Error::Unsupported));
         }

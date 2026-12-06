@@ -1,13 +1,191 @@
 #![no_main]
-use fax::decoder::{decode_g4, DecodeStatus};
-use fax::maps::{black, white, EOL};
-use fax::unified::{DecodeOptions, Decoder as FaxDecoder, Limits};
-use fax::{Bits, Color};
+use fax::decoder::decode_g4;
+use fax::maps::{black, mode, white, Mode, EOL};
+use fax::unified::{DecodeOptions, Decoder as FaxDecoder, Limits, Termination};
+use fax::{BitReader, Bits, ByteReader, Color};
 use hayro_ccitt::{
     DecodeSettings, Decoder as HayroDecoder, DecoderContext, EncodingMode as HayroMode,
 };
 use libfuzzer_sys::fuzz_target;
 use std::convert::Infallible;
+
+/// Check (on the rare raw-mode mismatch slow path only) whether `stream`
+/// decoded as Group 4 produces a duplicate `[x, x]` zero-length transition
+/// pair before `row_limit`. On those streams, `fax::unified` deliberately
+/// follows `libtiff` run-based reference-line parity while `hayro-ccitt` uses
+/// pixel-canonical reference lines.
+fn stream_has_2d_zero_run(
+    stream: &[u8],
+    width: u32,
+    row_limit: usize,
+    is_g3_2d: bool,
+    byte_aligned: bool,
+) -> bool {
+    let mut r = ByteReader::new(stream.iter().copied().map(Ok::<u8, Infallible>)).unwrap();
+    let mut reference: Vec<u32> = Vec::new();
+    let mut current: Vec<u32> = Vec::new();
+
+    for y in 0..row_limit {
+        if y > 0 && byte_aligned {
+            let rem = r.bits_to_byte_boundary();
+            if rem > 0 && r.consume(rem).is_err() {
+                return false;
+            }
+        }
+        while r.peek(9) == Some(0) {
+            let mut zeros = 0u32;
+            loop {
+                match r.peek(1) {
+                    Some(0) => {
+                        let _ = r.consume(1);
+                        zeros += 1;
+                    }
+                    Some(1) => {
+                        let _ = r.consume(1);
+                        if zeros < 11 {
+                            return false;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        current.clear();
+        if is_g3_2d {
+            let Some(tag) = r.peek(1) else {
+                return false;
+            };
+            if r.consume(1).is_err() {
+                return false;
+            }
+            if tag == 1 {
+                let mut a0 = 0u32;
+                let mut cb = false;
+                while a0 < width {
+                    let mut sum = 0u32;
+                    loop {
+                        let Some(v) = (if cb {
+                            black::decode(&mut r)
+                        } else {
+                            white::decode(&mut r)
+                        }) else {
+                            return false;
+                        };
+                        let Some(next) = sum.checked_add(u32::from(v)) else {
+                            return false;
+                        };
+                        sum = next;
+                        if v < 64 {
+                            break;
+                        }
+                    }
+                    a0 = a0.saturating_add(sum);
+                    if a0 < width {
+                        current.push(a0);
+                    }
+                    cb = !cb;
+                }
+                std::mem::swap(&mut reference, &mut current);
+                continue;
+            }
+        }
+        let mut a0 = 0u32;
+        let mut color_black = false;
+        let mut sor = true;
+        let mut ref_idx = 0usize;
+        while a0 < width {
+            let Some(m) = mode::decode(&mut r) else {
+                return false;
+            };
+            let find_b1 = |ref_idx: &mut usize, a0: u32, cb: bool, sor: bool| -> usize {
+                if sor {
+                    return 0;
+                }
+                while *ref_idx < reference.len() && reference[*ref_idx] <= a0 {
+                    *ref_idx += 1;
+                }
+                let want = usize::from(cb);
+                *ref_idx + ((*ref_idx ^ want) & 1)
+            };
+            match m {
+                Mode::Pass => {
+                    let b1_idx = find_b1(&mut ref_idx, a0, color_black, sor);
+                    sor = false;
+                    let Some(&b2) = reference.get(b1_idx + 1) else {
+                        return false;
+                    };
+                    a0 = b2;
+                    ref_idx = b1_idx + 2;
+                }
+                Mode::Vertical(d) => {
+                    let b1_idx = find_b1(&mut ref_idx, a0, color_black, sor);
+                    let b1 = reference.get(b1_idx).copied().unwrap_or(width);
+                    let Some(a1) = b1.checked_add_signed(i32::from(d)) else {
+                        return false;
+                    };
+                    if a1 == a0 && !sor && current.last() == Some(&a1) {
+                        return true;
+                    }
+                    sor = false;
+                    if a1 < width {
+                        current.push(a1);
+                    }
+                    a0 = a1;
+                    color_black = !color_black;
+                    if d > 0 {
+                        ref_idx = (b1_idx + 1).min(reference.len());
+                    } else {
+                        ref_idx = b1_idx.min(reference.len());
+                        while ref_idx > 0 && reference[ref_idx - 1] > a1 {
+                            ref_idx -= 1;
+                        }
+                    }
+                }
+                Mode::Horizontal => {
+                    let mut read_run = |cb: bool| -> Option<u32> {
+                        let mut sum = 0u32;
+                        loop {
+                            let v = if cb {
+                                black::decode(&mut r)?
+                            } else {
+                                white::decode(&mut r)?
+                            };
+                            sum = sum.checked_add(u32::from(v))?;
+                            if v < 64 {
+                                return Some(sum);
+                            }
+                        }
+                    };
+                    let Some(r1) = read_run(color_black) else {
+                        return false;
+                    };
+                    let Some(r2) = read_run(!color_black) else {
+                        return false;
+                    };
+                    if (sor && r1 == 0 && r2 == 0)
+                        || (!sor && r1 == 0 && current.last() == Some(&a0))
+                    {
+                        return true;
+                    }
+                    let a1 = a0 + r1;
+                    let a2 = a1 + r2;
+                    if a1 < width {
+                        current.push(a1);
+                    }
+                    if a2 < width {
+                        current.push(a2);
+                    }
+                    a0 = a2;
+                    sor = false;
+                }
+                _ => return false,
+            }
+        }
+        std::mem::swap(&mut reference, &mut current);
+    }
+    false
+}
 
 struct HayroCollector {
     rows: Vec<Vec<u32>>,
@@ -250,9 +428,9 @@ fn decode_fax_transitions(data: &[u8], opts: DecodeOptions) -> Option<Vec<Vec<u3
     let mut dec = FaxDecoder::new(data.iter().copied().map(Ok::<u8, Infallible>), opts).ok()?;
     let mut rows = Vec::new();
     loop {
-        match dec.advance() {
-            Ok(DecodeStatus::Incomplete) => rows.push(dec.transitions().to_vec()),
-            Ok(DecodeStatus::End) => return Some(rows),
+        match dec.next_row() {
+            Ok(Some(row)) => rows.push(row.transitions().to_vec()),
+            Ok(None) => return Some(rows),
             Err(_) => return None,
         }
     }
@@ -338,15 +516,18 @@ fuzz_target!(|data: &[u8]| {
         let eff_eol = if k > 0 && eob { true } else { eol };
         let encoded = encode_ccitt_stream(&transitions, width, k, eff_eol, align, eob);
 
-        let mut fopts = DecodeOptions::pdf(k, width);
-        fopts.end_of_line = eff_eol;
-        fopts.rows_are_byte_aligned = align;
-        fopts.end_of_block = eob;
-        fopts.rows = Some(height);
-        fopts.limits = Some(Limits::new(
-            Some(u64::from(width) * u64::from(height)),
-            Some(encoded.len()),
-        ));
+        let fopts = DecodeOptions::pdf(k, width)
+            .with_end_of_line(eff_eol)
+            .with_byte_aligned(align)
+            .with_termination(if eob {
+                Termination::Marker
+            } else {
+                Termination::Height(height)
+            })
+            .with_limits(Some(Limits::new(
+                Some(u64::from(width) * u64::from(height)),
+                Some(encoded.len()),
+            )));
 
         let fax_rows = decode_fax_transitions(&encoded, fopts)
             .expect("fax::unified must decode every valid encoded CCITT stream");
@@ -386,12 +567,15 @@ fuzz_target!(|data: &[u8]| {
     let height = (u32::from(data[3]) % 32) + 1;
     let payload = &data[6..];
 
-    let mut fopts = DecodeOptions::pdf(k, width);
-    fopts.end_of_line = eol;
-    fopts.rows_are_byte_aligned = align;
-    fopts.end_of_block = eob;
-    fopts.rows = Some(height);
-    fopts.limits = Some(Limits::new(Some(512 * 32), Some(payload.len())));
+    let fopts = DecodeOptions::pdf(k, width)
+        .with_end_of_line(eol)
+        .with_byte_aligned(align)
+        .with_termination(if eob {
+            Termination::Marker
+        } else {
+            Termination::Height(height)
+        })
+        .with_limits(Some(Limits::new(Some(512 * 32), Some(payload.len()))));
 
     let fax_res = decode_fax_transitions(payload, fopts);
     let hayro_res = decode_hayro_transitions(payload, width, height, k, eol, align, eob);
@@ -400,17 +584,29 @@ fuzz_target!(|data: &[u8]| {
     if hayro_supported {
         if let (Some(f_rows), Some(h_rows)) = (fax_res, hayro_res) {
             let common = f_rows.len().min(h_rows.len());
-            assert_eq!(
-                &f_rows[..common],
-                &h_rows[..common],
-                "raw differential mismatch (k={}, w={}, h={}, eol={}, align={}, eob={})",
-                k,
-                width,
-                height,
-                eol,
-                align,
-                eob
-            );
+            if f_rows[..common] != h_rows[..common] {
+                let first_diff = f_rows[..common]
+                    .iter()
+                    .zip(&h_rows[..common])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                let is_known_zero_run_ref_diff = k != 0
+                    && first_diff > 0
+                    && stream_has_2d_zero_run(payload, width, first_diff, k > 0, align);
+                if !is_known_zero_run_ref_diff {
+                    assert_eq!(
+                        &f_rows[..common],
+                        &h_rows[..common],
+                        "raw differential mismatch (k={}, w={}, h={}, eol={}, align={}, eob={})",
+                        k,
+                        width,
+                        height,
+                        eol,
+                        align,
+                        eob
+                    );
+                }
+            }
         }
     }
 });
