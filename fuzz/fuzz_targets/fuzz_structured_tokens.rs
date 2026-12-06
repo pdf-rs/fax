@@ -388,6 +388,28 @@ fn stream_has_2d_zero_run(
     false
 }
 
+/// True if `stream` starts with fill bits plus an EOL (`>= 11` zeros then `1`).
+///
+/// `fax::unified` consumes such an EOL at the first row of an
+/// `end_of_line = false` stream, as ISO 32000-1 allows (see
+/// `optional_eols_accepted_when_end_of_line_is_false` in
+/// `tests/container_modes.rs`), and then keeps the stream's byte-alignment
+/// grid; `hayro-ccitt` strict mode starts decoding at bit 0 instead. The two
+/// therefore read different bits from row 0 on, so no parity holds on such a
+/// stream and the differential oracle is skipped for it.
+fn starts_with_fill_eol(stream: &[u8]) -> bool {
+    let mut zeros = 0usize;
+    for &byte in stream {
+        for shift in (0..8).rev() {
+            if (byte >> shift) & 1 == 1 {
+                return zeros >= 11;
+            }
+            zeros += 1;
+        }
+    }
+    false
+}
+
 struct HayroCollector {
     rows: Vec<Vec<u32>>,
     max_rows: usize,
@@ -636,13 +658,17 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Differential parity against hayro-ccitt on mutually supported strict modes.
+    // A stream that opens with fill bits + EOL is excluded: fax consumes that
+    // optional EOL (`end_of_line = false`, ISO 32000-1) and hayro-ccitt does
+    // not, so they decode from different bit positions (see `starts_with_fill_eol`).
     let hayro_ok_mode = case.msb_first
         && width <= 4096
         && opts.damaged_rows_before_error() == 0
         && stopped_reason.is_none()
         && max_input_bytes.map_or(true, |m| m >= stream.len())
         && !(encoding == EncodingMode::Group4 && opts.end_of_line())
-        && !(opts.end_of_line() && opts.is_byte_aligned());
+        && !(opts.end_of_line() && opts.is_byte_aligned())
+        && (opts.end_of_line() || !starts_with_fill_eol(&stream));
     if iter_ok && hayro_ok_mode {
         let hayro_mode = match encoding {
             EncodingMode::Group4 => HayroMode::Group4,
