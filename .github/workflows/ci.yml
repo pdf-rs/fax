@@ -66,3 +66,11 @@ jobs:
 
       - name: Check MSRV (no_std)
         run: cargo check --no-default-features
+
+      - name: Test MSRV (without post-1.71 dev-deps)
+        run: |
+          sed -i '/^\[dev-dependencies\]/,/^$/d' Cargo.toml
+          cargo test --lib
+          cargo test --lib --no-default-features
+          cargo test --doc
+          cargo test --test cancellation --test end_of_data --test errors --test wide_lines
