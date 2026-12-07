@@ -590,9 +590,13 @@ fuzz_target!(|data: &[u8]| {
                     .zip(&h_rows[..common])
                     .position(|(a, b)| a != b)
                     .unwrap_or(0);
+                // The zero-length flip can sit in an earlier row, where it shifts
+                // the reference line, or in the differing row itself, where a
+                // V(0) that starts the row black is followed by a vertical code
+                // that lands back on the same position. Cover that row too.
                 let is_known_zero_run_ref_diff = k != 0
                     && first_diff > 0
-                    && stream_has_2d_zero_run(payload, width, first_diff, k > 0, align);
+                    && stream_has_2d_zero_run(payload, width, first_diff + 1, k > 0, align);
                 if !is_known_zero_run_ref_diff {
                     assert_eq!(
                         &f_rows[..common],
