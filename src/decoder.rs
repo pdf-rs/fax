@@ -5,7 +5,7 @@ use core::fmt;
 use core::iter::repeat;
 use core::mem;
 
-use crate::maps::{black, mode, white, Mode, EDFB_HALF, EOL};
+use crate::maps::{black, mode, white, Mode};
 use crate::{BitReader, ByteReader, Color, Transitions};
 
 fn with_markup<D, R>(decoder: D, reader: &mut R) -> Option<u32>
@@ -443,7 +443,7 @@ impl<E, R: Iterator<Item = Result<u8, E>>> Group4Decoder<R> {
         &self.reference
     }
 
-    pub fn line(&self) -> Line {
+    pub fn line(&self) -> Line<'_> {
         Line {
             transitions: &self.reference,
             width: self.width,
@@ -457,13 +457,14 @@ pub struct Line<'a> {
 }
 impl<'a> Line<'a> {
     pub fn pels(&self) -> impl Iterator<Item = Color> + 'a {
-        pels(&self.transitions, self.width)
+        pels(self.transitions, self.width)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maps::EDFB_HALF;
 
     /// Fuzz artifact: 5 bytes that triggered checked_add overflow in G4
     /// horizontal mode before the fix. The overflow is now caught by
@@ -585,8 +586,10 @@ mod tests {
             // Canonical form: decoder must not append the width sentinel.
             assert!(
                 decoded_line.iter().all(|&t| t < width),
-                "decoder produced non-canonical transition list {decoded_line:?} \
-                 (contains width={width}); transitions should all be < width"
+                "decoder produced non-canonical transition list {:?} \
+                 (contains width={}); transitions should all be < width",
+                decoded_line,
+                width
             );
         }
     }

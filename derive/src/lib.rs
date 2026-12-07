@@ -151,7 +151,7 @@ impl BitMap {
                 let size = 1usize << lut.width;
                 let width = lut.width;
                 let entries: Vec<_> = lut.data.iter().enumerate().map(|(i, node)| match node {
-                    None => quote!{ Entry::Empty }.into(),
+                    None => quote!{ Entry::Empty },
                     Some(node) => {
                         let entry_bits = bits.concat(Bits::new(i as u16, lut.width));
                         self.walk(defs, node, entry_bits)
@@ -200,12 +200,6 @@ impl Bits {
             data: self.data << rhs.len | rhs.data,
             len: self.len + rhs.len
         }
-    }
-    fn common_prefix_len(self, other: Bits) -> u8 {
-        (self.align_left() ^ other.align_left()).leading_zeros() as u8
-    }
-    fn align_left(self) -> u16 {
-        self.data << (16 - self.len)
     }
     fn prefix(self, len: u8) -> u16 {
         assert!(len <= self.len);
@@ -301,13 +295,6 @@ enum Node<T> {
     PrefixLut(PrefixLut<T>)
 }
 impl<T: Copy + Default + Debug> Node<T> {
-    fn size(&self) -> usize {
-        match self {
-            Node::Value(_, _) => 1,
-            Node::LeafLut(ref lut) => 1 << lut.width,
-            Node::PrefixLut(ref lut) => lut.size(),
-        }
-    }
     fn cost(&self) -> f64 {
         match self {
             Node::Value(_, _) => 0.0,
@@ -329,7 +316,7 @@ impl<T: Copy + Default + Debug> Node<T> {
             _ => {
                 let width = patterns.iter().map(|(_, b)| b.len).max().unwrap() - prefix;
                 if width > 8 {
-                    Some(Node::PrefixLut(PrefixLut::build(&patterns, prefix)))
+                    Some(Node::PrefixLut(PrefixLut::build(patterns, prefix)))
                 } else {
                     Some(Node::LeafLut(LeafLut::build(patterns, prefix, width) ))
                 }
@@ -343,9 +330,6 @@ struct PrefixLut<T> {
     data: Vec<Option<Node<T>>>
 }
 impl<T: Copy + Default + Debug> PrefixLut<T> {
-    fn size(&self) -> usize {
-        self.data.iter().filter_map(|o| o.as_ref().map(|n| n.size())).sum::<usize>() + self.data.len()
-    }
     // cost per 1 bit
     fn cost(&self) -> f64 {
         self.data.iter().filter_map(|o| o.as_ref().map(|n| n.cost())).sum::<f64>() * 0.5f64.powi(-(self.width as i32))
@@ -384,7 +368,7 @@ impl<T: Copy + Default + Debug> PrefixLut<T> {
             }
         }
 
-        let data: Vec<_> = slots.iter().map(|patterns| Node::build_prefix(&patterns, width)).collect();
+        let data: Vec<_> = slots.iter().map(|patterns| Node::build_prefix(patterns, width)).collect();
 
         PrefixLut {
             data,
