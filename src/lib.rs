@@ -147,18 +147,40 @@ pub trait BitWriter {
 }
 pub struct VecWriter {
     data: Vec<u8>,
-    partial: u32,
+    partial: u64,
     len: u8,
 }
 impl BitWriter for VecWriter {
     type Error = Infallible;
+    #[inline]
     fn write(&mut self, bits: Bits) -> Result<(), Self::Error> {
-        self.partial |= (bits.data as u32) << (32 - self.len - bits.len);
-        self.len += bits.len;
-        while self.len >= 8 {
-            self.data.push((self.partial >> 24) as u8);
-            self.partial <<= 8;
-            self.len -= 8;
+        let mut len = u32::from(bits.len);
+        if len == 0 {
+            return Ok(());
+        }
+        let data = if len <= 16 {
+            u64::from(bits.data) & (u64::from(u16::MAX) >> (16 - len))
+        } else {
+            while len > 32 {
+                let chunk = (len - 32).min(32);
+                self.len += chunk as u8;
+                if self.len >= 32 {
+                    self.data
+                        .extend_from_slice(&((self.partial >> 32) as u32).to_be_bytes());
+                    self.partial <<= 32;
+                    self.len -= 32;
+                }
+                len -= chunk;
+            }
+            u64::from(bits.data)
+        };
+        self.partial |= data << (64 - u32::from(self.len) - len);
+        self.len += len as u8;
+        if self.len >= 32 {
+            self.data
+                .extend_from_slice(&((self.partial >> 32) as u32).to_be_bytes());
+            self.partial <<= 32;
+            self.len -= 32;
         }
         Ok(())
     }
@@ -182,8 +204,13 @@ impl VecWriter {
 
     /// Pad the output with `0` bits until it is at a byte boundary.
     pub fn pad(&mut self) {
+        while self.len >= 8 {
+            self.data.push((self.partial >> 56) as u8);
+            self.partial <<= 8;
+            self.len -= 8;
+        }
         if self.len > 0 {
-            self.data.push((self.partial >> 24) as u8);
+            self.data.push((self.partial >> 56) as u8);
             self.partial = 0;
             self.len = 0;
         }
@@ -579,14 +606,10 @@ impl<'a> Transitions<'a> {
             None
         }
     }
-    fn peek(&self) -> Option<u32> {
-        self.edges.get(self.pos).cloned()
-    }
-    fn skip(&mut self, n: usize) {
-        self.pos += n;
-    }
 }
 
+/// Up to 16 right-aligned bits (`len` in `0..=16`; values `> 16` are
+/// zero-extended on the high side by [`VecWriter`]).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bits {
     pub data: u16,
