@@ -1,7 +1,7 @@
 use fax::{
     encoder::Encoder, slice_bits, slice_reader, BitReader, BitWriter, Bits, ByteReader, Color,
 };
-use std::{convert::Infallible, fs};
+use std::fs;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -66,7 +66,7 @@ where
             println!("{} != {}", expected, bits);
             return Err(());
         }
-        self.reader.consume(bits.len);
+        self.reader.consume(bits.len).map_err(|_| ())?;
         Ok(())
     }
 }

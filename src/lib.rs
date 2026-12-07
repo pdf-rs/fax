@@ -196,6 +196,12 @@ impl VecWriter {
     }
 }
 
+impl Default for VecWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct ByteReader<R> {
     read: R,
     partial: u32,
@@ -423,28 +429,20 @@ mod tests {
         let eol: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
         for fill_count in 0u8..=7 {
-            let mut stream_bits = Vec::new();
-
             // Initial EOL with fill
-            for _ in 0..fill_count {
-                stream_bits.push(0);
-            }
+            let mut stream_bits = alloc::vec![0u8; usize::from(fill_count)];
             stream_bits.extend_from_slice(eol);
 
             // Line: white(4) = 1011
             stream_bits.extend_from_slice(&[1, 0, 1, 1]);
 
             // EOL with fill
-            for _ in 0..fill_count {
-                stream_bits.push(0);
-            }
+            stream_bits.resize(stream_bits.len() + usize::from(fill_count), 0);
             stream_bits.extend_from_slice(eol);
 
             // RTC: 5 more EOLs with fill
             for _ in 0..5 {
-                for _ in 0..fill_count {
-                    stream_bits.push(0);
-                }
+                stream_bits.resize(stream_bits.len() + usize::from(fill_count), 0);
                 stream_bits.extend_from_slice(eol);
             }
 
@@ -546,7 +544,7 @@ impl<'a> Transitions<'a> {
         if start_of_row {
             if color == Color::Black {
                 self.pos = 1;
-                return self.edges.get(0).cloned();
+                return self.edges.first().cloned();
             } else {
                 self.pos = 2;
                 return self.edges.get(1).cloned();

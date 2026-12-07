@@ -8,11 +8,7 @@ use crate::{
 };
 
 fn absdiff(a: u32, b: u32) -> u32 {
-    if a > b {
-        a - b
-    } else {
-        b - a
-    }
+    a.abs_diff(b)
 }
 
 pub struct Encoder<W> {
@@ -73,7 +69,7 @@ impl<W: BitWriter> Encoder<W> {
                     None
                 })
             })
-            .filter_map(|x| x);
+            .flatten();
         let writer = &mut self.writer;
         self.current.clear();
 

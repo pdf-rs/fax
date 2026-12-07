@@ -1,6 +1,5 @@
 use fax::{decoder, decoder::pels, BitWriter, Bits, Color, VecWriter};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 
 fn split_once_byte(data: &[u8], needle: u8) -> Option<(&[u8], &[u8])> {
     let pos = data.iter().position(|&b| b == needle)?;
@@ -20,19 +19,15 @@ fn main() {
     dbg!(header2);
     let (w, h) = header2.split_once(" ").unwrap();
     let width: u32 = w.parse().unwrap();
-    let h: u32 = h.parse().unwrap();
+    let _h: u32 = h.parse().unwrap();
 
     let mut ref_lines = ref_image.chunks_exact((width as usize + 7) / 8);
 
-    let data;
-    let inverted;
-    if input.ends_with(".tiff") {
+    let (data, inverted) = if input.ends_with(".tiff") {
         use tiff::{decoder::Decoder, tags::Tag};
         let tiff = std::fs::read(&input).unwrap();
         let reader = std::io::Cursor::new(tiff.as_slice());
         let mut decoder = Decoder::new(reader).unwrap();
-        let (w, h) = decoder.chunk_dimensions();
-        let mut buf = vec![0; w as usize * h as usize];
         let strip_offset = decoder
             .get_tag(Tag::StripOffsets)
             .unwrap()
@@ -50,12 +45,13 @@ fn main() {
             .into_u16()
             .unwrap();
 
-        data = tiff[strip_offset..strip_offset + strip_bytes].to_vec();
-        inverted = interpr != 0;
+        (
+            tiff[strip_offset..strip_offset + strip_bytes].to_vec(),
+            interpr != 0,
+        )
     } else {
-        data = fs::read(&input).unwrap();
-        inverted = false;
-    }
+        (fs::read(&input).unwrap(), false)
+    };
     let mut height = 0;
     let (black, white) = match inverted {
         false => (Bits { data: 1, len: 1 }, Bits { data: 0, len: 1 }),

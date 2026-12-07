@@ -534,15 +534,13 @@ fuzz_target!(|data: &[u8]| {
                             let mut packed = vec![0u8; row_bytes];
                             row.pack(&mut packed);
                             // Verify Row::pack bit-for-bit against pels()!
-                            let mut x = 0usize;
-                            for color in pels(t, width) {
+                            for (x, color) in pels(t, width).enumerate() {
                                 let bit = (packed[x >> 3] >> (7 - (x & 7))) & 1;
                                 let expected = match (color, opts.black_is_1()) {
                                     (Color::Black, true) | (Color::White, false) => 1,
                                     (Color::Black, false) | (Color::White, true) => 0,
                                 };
                                 assert_eq!(bit, expected, "Row::pack mismatch at x={x}");
-                                x += 1;
                             }
                             // Verify unused tail bits match TailBits policy.
                             let expected_tail = match opts.tail_bits() {
@@ -665,7 +663,7 @@ fuzz_target!(|data: &[u8]| {
         && width <= 4096
         && opts.damaged_rows_before_error() == 0
         && stopped_reason.is_none()
-        && max_input_bytes.map_or(true, |m| m >= stream.len())
+        && max_input_bytes.is_none_or(|m| m >= stream.len())
         && !(encoding == EncodingMode::Group4 && opts.end_of_line())
         && !(opts.end_of_line() && opts.is_byte_aligned())
         && (opts.end_of_line() || !starts_with_fill_eol(&stream));

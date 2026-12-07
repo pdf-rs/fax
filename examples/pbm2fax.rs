@@ -1,4 +1,4 @@
-use fax::{encoder::Encoder, slice_bits, tiff, ByteReader, Color, VecWriter};
+use fax::{encoder::Encoder, slice_bits, tiff, Color, VecWriter};
 use std::fs;
 
 fn main() {
@@ -36,5 +36,5 @@ fn main() {
     }
     let data = encoder.finish().unwrap().finish();
 
-    fs::write(&output, &tiff::wrap(&data, width, height)).unwrap();
+    fs::write(&output, tiff::wrap(&data, width, height)).unwrap();
 }
