@@ -1,3 +1,27 @@
+//! CCITT Group 4 (ITU-T T.6) bi-level image encoders.
+//!
+//! # Start here
+//!
+//! For new code, prefer [`Group4Encoder`] (or one-shot [`encode_packed`]) with
+//! [`EncodeOptions`]:
+//! - Presets for PDF ([`EncodeOptions::pdf`]), TIFF
+//!   ([`EncodeOptions::tiff_group4`]), and JBIG2 MMR
+//!   ([`EncodeOptions::jbig2_mmr`]).
+//! - Direct 1-bit packed input ([`Group4Encoder::encode_packed_row`], 64-bit
+//!   word scanning), zero-unpacking transition input
+//!   ([`Group4Encoder::encode_transitions`]), and per-pixel fallback
+//!   ([`Group4Encoder::encode_pels`]).
+//! - Full container controls: `black_is_1`, `end_of_block`,
+//!   `rows_are_byte_aligned`, `msb_first` (`FillOrder`), and cooperative
+//!   cancellation via [`StopCheck`](crate::unified::StopCheck).
+//!
+//! The legacy [`Encoder`] over [`BitWriter`] remains available for backwards
+//! compatibility.
+
+mod group4;
+
+pub use group4::{encode_packed, EncodeError, EncodeOptions, Group4Encoder};
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
@@ -7,10 +31,10 @@ use crate::{
     BitWriter, Bits, Color,
 };
 
-const PASS_BITS: Bits = Bits { data: 1, len: 4 };
-const HORIZONTAL_BITS: Bits = Bits { data: 1, len: 3 };
+pub(crate) const PASS_BITS: Bits = Bits { data: 1, len: 4 };
+pub(crate) const HORIZONTAL_BITS: Bits = Bits { data: 1, len: 3 };
 /// Vertical mode codes indexed by `(delta + 3) as usize` for `delta` in `-3..=3`.
-const VERTICAL_BITS: [Bits; 7] = [
+pub(crate) const VERTICAL_BITS: [Bits; 7] = [
     Bits { data: 2, len: 7 }, // V(-3)
     Bits { data: 2, len: 6 }, // V(-2)
     Bits { data: 2, len: 3 }, // V(-1)

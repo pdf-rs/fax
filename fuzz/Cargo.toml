@@ -59,3 +59,10 @@ path = "fuzz_targets/fuzz_structured_tokens.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_encode_g4"
+path = "fuzz_targets/fuzz_encode_g4.rs"
+test = false
+doc = false
+bench = false
