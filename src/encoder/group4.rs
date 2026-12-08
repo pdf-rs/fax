@@ -140,13 +140,13 @@ impl EncodeOptions {
 
     /// Preset for TIFF Compression 4 (CCITT Group 4):
     /// `black_is_1 = true` (`0` bit = CCITT white run, `1` bit = CCITT black
-    /// run — matching `libtiff` strip buffers for both `WhiteIsZero` and
-    /// `BlackIsZero` raw sample bits, as well as PBM `P4`),
-    /// `end_of_block = true`, `FillOrder = 1` (`msb_first = true`).
+    /// run — matching `libtiff` strip buffers for `WhiteIsZero` raw sample
+    /// bits, as well as PBM `P4`), `end_of_block = true`, `FillOrder = 1`
+    /// (`msb_first = true`).
     ///
-    /// For `FillOrder = 2`, chain `.with_msb_first(false)`. Chain
-    /// `.with_black_is_1(false)` only if your input buffer encodes CCITT white
-    /// runs as `1` bits (e.g. PDF `BlackIs1 = false`).
+    /// A `BlackIsZero` buffer has `1 = white`, which is the caller's inversion
+    /// to make: chain `.with_black_is_1(false)`. For `FillOrder = 2`, chain
+    /// `.with_msb_first(false)`.
     #[inline]
     pub const fn tiff_group4(columns: u32) -> Self {
         Self {
@@ -618,7 +618,10 @@ impl Group4Encoder {
     /// directly after a container header prefix.
     ///
     /// Any existing prefix in `buffer` is preserved and excluded from
-    /// [`Self::bytes_written`].
+    /// [`Self::bytes_written`]. The prefix must end on a byte boundary of the
+    /// compressed stream: encoding starts a fresh byte and [`Self::finish`]
+    /// pads the last byte with zeros, so the output cannot be bit-spliced onto
+    /// a partial byte.
     ///
     /// Returns [`EncodeError::ZeroWidth`] if `options.columns() == 0`.
     pub fn with_buffer(buffer: Vec<u8>, options: EncodeOptions) -> Result<Self, EncodeError> {
