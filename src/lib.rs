@@ -13,9 +13,11 @@
 //! - [`unified::Decoder::new`] / [`unified::decode`] for streaming byte
 //!   iterators (such as `std::io::Read::bytes()`).
 //!
-//! For Group 4 encoding, use [`encoder::Encoder`] with [`VecWriter`] (or any
-//! [`BitWriter`]). Legacy decoders live in [`decoder`]; low-level bit I/O and
-//! raw Huffman tables live at the crate root and in [`maps`].
+//! For Group 4 encoding, use [`unified::Encoder`] / [`unified::encode_packed`]
+//! (fastest, 64-bit word scanning and PDF/TIFF/JBIG2 presets), or legacy
+//! [`encoder::Encoder`] with [`VecWriter`] (or any [`BitWriter`]). Legacy
+//! decoders live in [`decoder`]; low-level bit I/O and raw Huffman tables live
+//! at the crate root and in [`maps`].
 //!
 //! # Row representation
 //!
@@ -99,7 +101,6 @@ pub mod decoder;
 
 pub mod unified;
 
-/// Group 4 (ITU-T T.6 / MMR) encoder.
 pub mod encoder;
 
 /// Minimal single-strip TIFF header writer helper.

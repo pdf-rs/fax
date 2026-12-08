@@ -73,4 +73,4 @@ jobs:
           cargo test --lib
           cargo test --lib --no-default-features
           cargo test --doc
-          cargo test --test cancellation --test end_of_data --test errors --test wide_lines
+          cargo test --test cancellation --test end_of_data --test errors --test wide_lines --test encoder

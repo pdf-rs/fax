@@ -1,104 +1,16 @@
+//! Legacy Group 4 encoder over [`BitWriter`].
+//!
+//! Prefer [`crate::unified::Encoder`] and [`crate::unified::encode_packed`] for
+//! new code. This wrapper delegates its T.6 row encoding to the shared unified
+//! encoder core under the hood so existing callers remain backwards-compatible.
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::{
-    maps::{black, white, EDFB_HALF},
-    BitWriter, Bits, Color,
-};
-
-const PASS_BITS: Bits = Bits { data: 1, len: 4 };
-const HORIZONTAL_BITS: Bits = Bits { data: 1, len: 3 };
-/// Vertical mode codes indexed by `(delta + 3) as usize` for `delta` in `-3..=3`.
-const VERTICAL_BITS: [Bits; 7] = [
-    Bits { data: 2, len: 7 }, // V(-3)
-    Bits { data: 2, len: 6 }, // V(-2)
-    Bits { data: 2, len: 3 }, // V(-1)
-    Bits { data: 1, len: 1 }, // V(0)
-    Bits { data: 3, len: 3 }, // V(+1)
-    Bits { data: 3, len: 6 }, // V(+2)
-    Bits { data: 3, len: 7 }, // V(+3)
-];
-
-#[inline]
-pub(crate) fn find_b1_idx(
-    reference: &[u32],
-    ref_idx: &mut usize,
-    a0: u32,
-    color_is_black: bool,
-    start_of_line: bool,
-) -> usize {
-    if start_of_line {
-        return 0;
-    }
-    let ref_len = reference.len();
-    let mut idx = *ref_idx;
-    if idx < ref_len && reference[idx] <= a0 {
-        idx = find_b1_advance(reference, idx, a0);
-        *ref_idx = idx;
-    }
-    let want_parity = usize::from(color_is_black);
-    idx + ((idx ^ want_parity) & 1)
-}
-
-#[inline]
-fn find_b1_advance(reference: &[u32], mut idx: usize, a0: u32) -> usize {
-    let ref_len = reference.len();
-    let probe_end = idx.saturating_add(16).min(ref_len);
-    idx += 1;
-    while idx < probe_end && reference[idx] <= a0 {
-        idx += 1;
-    }
-    if idx < ref_len && reference[idx] <= a0 {
-        idx += reference[idx..].partition_point(|&x| x <= a0);
-    }
-    idx
-}
-
-#[inline]
-fn encode_run<W: BitWriter>(
-    writer: &mut W,
-    color_is_black: bool,
-    mut n: u32,
-) -> Result<(), W::Error> {
-    let table: &[(u16, Bits); 104] = if color_is_black {
-        &black::ENTRIES
-    } else {
-        &white::ENTRIES
-    };
-
-    while n >= 2560 {
-        writer.write(table[103].1)?;
-        n -= 2560;
-    }
-    if n >= 64 {
-        let idx = (63 + (n >> 6)) as usize;
-        writer.write(table[idx].1)?;
-        n &= 63;
-    }
-
-    writer.write(table[n as usize].1)
-}
-
-#[inline]
-fn next_transition(
-    pels: &mut impl Iterator<Item = Color>,
-    x: &mut u32,
-    prev: &mut Color,
-    width: u32,
-) -> Option<u32> {
-    while *x < width {
-        let c = pels.next()?;
-        let pos = *x;
-        *x += 1;
-        if c != *prev {
-            debug!("  {pos} {c:?}");
-            *prev = c;
-            return Some(pos);
-        }
-    }
-    None
-}
+use crate::maps::EDFB_HALF;
+use crate::unified::encode::encode_2d_row_legacy;
+use crate::{BitWriter, Color};
 
 pub struct Encoder<W> {
     writer: W,
@@ -117,105 +29,16 @@ impl<W: BitWriter> Encoder<W> {
 
     pub fn encode_line(
         &mut self,
-        mut pels: impl Iterator<Item = Color>,
+        pels: impl Iterator<Item = Color>,
         width: u32,
     ) -> Result<(), W::Error> {
-        self.current.clear();
-        let ref_len = self.reference.len();
-        let mut ref_idx = 0usize;
-        let mut a0: u32 = 0;
-        let mut color_is_black = false;
-        let mut start_of_line = true;
-        let mut pel_x: u32 = 0;
-        let mut pel_prev = Color::White;
-
-        while a0 < width {
-            let a1 = match next_transition(&mut pels, &mut pel_x, &mut pel_prev, width) {
-                Some(a1) => {
-                    self.current.push(a1);
-                    a1
-                }
-                None => width,
-            };
-
-            loop {
-                let b1_idx = find_b1_idx(
-                    &self.reference,
-                    &mut ref_idx,
-                    a0,
-                    color_is_black,
-                    start_of_line,
-                );
-                let b1 = if b1_idx < ref_len {
-                    self.reference[b1_idx]
-                } else {
-                    width
-                };
-                let b2 = self.reference.get(b1_idx + 1).copied();
-                start_of_line = false;
-                debug!("  a0={a0}, a1={a1}, b1={b1}, b2={b2:?}");
-
-                if let Some(b2_val) = b2 {
-                    if b2_val < a1 {
-                        debug!("  Pass");
-                        self.writer.write(PASS_BITS)?;
-                        a0 = b2_val;
-                        ref_idx = (b1_idx + 2).min(ref_len);
-                        continue;
-                    }
-                }
-
-                if a1.abs_diff(b1) <= 3 {
-                    // Positions are u32, and rows may be wider than 32,767
-                    // pixels, so neither operand fits in i16/i8 on its own:
-                    // `a1 as i16 - b1 as i16` overflows as soon as the two
-                    // straddle 32,767. Only the *difference* is known to be
-                    // small, and that is enough: we are here only when
-                    // |a1 - b1| <= 3, so the true difference is -3..=3.
-                    //
-                    // wrapping_sub subtracts modulo 2^32. Since a1 and b1
-                    // are congruent to their difference mod 2^32, and 2^8
-                    // divides 2^32, the wrapped result is also congruent to
-                    // the true difference mod 2^8 -- i.e. its low 8 bits are
-                    // exactly the two's-complement form of a value in
-                    // -3..=3. `as i8` reads off precisely those 8 bits, so
-                    // the cast returns the true difference with no wider
-                    // intermediate type involved.
-                    let delta = a1.wrapping_sub(b1) as i8;
-                    debug!("  Vertical({delta})");
-                    self.writer.write(VERTICAL_BITS[(delta + 3) as usize])?;
-                    a0 = a1;
-                    color_is_black = !color_is_black;
-                    ref_idx = if delta < 0 {
-                        b1_idx.saturating_sub(1).min(ref_len)
-                    } else {
-                        (b1_idx + 1).min(ref_len)
-                    };
-                } else {
-                    let a2 = match next_transition(&mut pels, &mut pel_x, &mut pel_prev, width) {
-                        Some(a2) => {
-                            self.current.push(a2);
-                            a2
-                        }
-                        None => width,
-                    };
-                    let a0a1 = a1.saturating_sub(a0);
-                    let a1a2 = a2.saturating_sub(a1);
-                    debug!(
-                        "  Horizontal({}, {}) color={}",
-                        a0a1,
-                        a1a2,
-                        if color_is_black { "Black" } else { "White" }
-                    );
-                    self.writer.write(HORIZONTAL_BITS)?;
-                    encode_run(&mut self.writer, color_is_black, a0a1)?;
-                    encode_run(&mut self.writer, !color_is_black, a1a2)?;
-                    a0 = a2;
-                }
-                break;
-            }
-        }
-
+        encode_2d_row_legacy(
+            &mut self.writer,
+            &self.reference,
+            &mut self.current,
+            pels,
+            width,
+        )?;
         mem::swap(&mut self.reference, &mut self.current);
         debug!("next line");
         Ok(())
@@ -232,8 +55,10 @@ impl<W: BitWriter> Encoder<W> {
 mod tests {
     use super::*;
     use crate::maps::mode::{self, Mode};
+    use crate::maps::{black, white};
+    use crate::unified::encode::{HORIZONTAL_BITS, PASS_BITS, VERTICAL_BITS};
     use crate::unified::{DecodeOptions, Decoder};
-    use crate::VecWriter;
+    use crate::{Bits, VecWriter};
 
     #[test]
     fn encoder_lut_tables_match_maps() {

@@ -283,3 +283,47 @@ impl<'a, E: Debug, R: Iterator<Item = Result<u8, E>>> BitWriter for TestWriter<'
         Ok(())
     }
 }
+
+#[test]
+fn unified_encoder_tiff_crate_container_interop() {
+    use fax::unified::{encode_packed, EncodeOptions};
+
+    let width = 173u32;
+    let height = 40u32;
+    let row_len = ((width as usize) + 7) / 8;
+    let mut flat = vec![0u8; row_len * height as usize];
+    let mut state = 0x0102_0304_0506_0708u64;
+    for b in &mut flat {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = (state & 0xFF) as u8;
+    }
+
+    let encoded = encode_packed(&flat, height, EncodeOptions::tiff_group4(width)).unwrap();
+    let tiff_bytes = fax::tiff::wrap(&encoded, width, height);
+
+    // Interoperability check with the `tiff` crate container parser and its
+    // bundled legacy fax decoder (`PhotometricInterpretation = 0` is normalized
+    // to BlackIsZero by `read_image()`, so bits are inverted vs `black_is_1`).
+    let mut tiff_dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&tiff_bytes)).unwrap();
+    assert_eq!(tiff_dec.dimensions().unwrap(), (width, height));
+    let decoded = match tiff_dec.read_image().unwrap() {
+        tiff::decoder::DecodingResult::U8(buf) => buf,
+        other => panic!("unexpected tiff decoding result: {:?}", other),
+    };
+
+    assert_eq!(decoded.len(), flat.len());
+    let keep = !0u8 << (8 - (width & 7));
+    for (r, (orig, got)) in flat
+        .chunks_exact(row_len)
+        .zip(decoded.chunks_exact(row_len))
+        .enumerate()
+    {
+        let mut expected: Vec<u8> = orig.iter().map(|b| !b).collect();
+        *expected.last_mut().unwrap() &= keep;
+        let mut actual = got.to_vec();
+        *actual.last_mut().unwrap() &= keep;
+        assert_eq!(actual, expected, "tiff crate interop mismatch at row {}", r);
+    }
+}

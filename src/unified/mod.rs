@@ -1,9 +1,11 @@
-//! Recommended unified CCITT Group 3 / Group 4 decoder.
+//! Recommended unified CCITT Group 3 / Group 4 decoder and Group 4 encoder.
 //!
 //! Handles Group 4 (ITU-T T.6 / MMR, 2D), Group 3 1D (ITU-T T.4 MH, run-length
-//! per row), and Group 3 2D (ITU-T T.4 MR, mixed 1D/2D) coding through a single
-//! [`Decoder`] and [`DecodeOptions`], supporting the full PDF `CCITTFaxDecode`
-//! parameter set (ISO 32000-1/2 §7.4.6 Table 11) and TIFF 6.0 CCITT strips.
+//! per row), and Group 3 2D (ITU-T T.4 MR, mixed 1D/2D) decoding through a
+//! single [`Decoder`] and [`DecodeOptions`], supporting the full PDF
+//! `CCITTFaxDecode` parameter set (ISO 32000-1/2 §7.4.6 Table 11) and TIFF 6.0
+//! CCITT strips, plus fast Group 4 encoding through [`Encoder`],
+//! [`EncodeOptions`], and [`encode_packed`].
 //!
 //! # Choosing an entry point
 //!
@@ -89,6 +91,7 @@
 //!   assembly, and PDF filter chains or `/Decode` arrays belong in the caller.
 
 mod decode;
+pub(crate) mod encode;
 mod reader;
 mod rtc;
 mod stop;
@@ -96,6 +99,7 @@ mod tables;
 
 pub use crate::decoder::pels;
 pub use crate::Color;
+pub use encode::{encode_packed, EncodeError, EncodeOptions, Encoder};
 pub use reader::{ByteSource, SliceInput};
 pub use stop::{StopCheck, StopReason};
 
