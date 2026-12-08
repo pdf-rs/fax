@@ -29,6 +29,7 @@ jobs:
           - fuzz_decode_unified
           - fuzz_diff_oracles
           - fuzz_structured_tokens
+          - fuzz_encode_g4
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
