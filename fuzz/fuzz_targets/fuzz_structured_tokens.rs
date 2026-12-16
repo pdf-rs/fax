@@ -698,13 +698,15 @@ fuzz_target!(|data: &[u8]| {
                     .position(|(a, b)| a != b)
                     .unwrap_or(0);
                 // Ignore only proven libtiff-vs-hayro reference-line divergence
-                // on a row after a tolerated `[x, x]` zero-length 2D run.
+                // on a row after a tolerated `[x, x]` zero-length 2D run, or on
+                // the differing row itself when the zero-length flip sits there
+                // (same rule as fuzz_diff_oracles).
                 let is_known_zero_run_ref_diff = encoding != EncodingMode::Group3_1D
                     && first_diff > 0
                     && stream_has_2d_zero_run(
                         &stream,
                         width,
-                        first_diff,
+                        first_diff + 1,
                         encoding == EncodingMode::Group3_2D,
                         opts.is_byte_aligned(),
                     );
