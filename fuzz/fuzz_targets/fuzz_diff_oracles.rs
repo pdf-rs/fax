@@ -187,6 +187,28 @@ fn stream_has_2d_zero_run(
     false
 }
 
+/// True if `stream` starts with fill bits plus an EOL (`>= 11` zeros then `1`).
+///
+/// With `end_of_line = false`, `fax::unified` consumes such an EOL at the first
+/// row (ISO 32000-1 allows it) and keeps the stream's byte-alignment grid,
+/// while `hayro-ccitt` treats the leading EOL as evidence of EOL framing
+/// (`has_eols`) and then reads EOLs after every row instead of aligning.
+/// The two read different bits from row 0 on, so no parity holds on such a
+/// stream and the differential oracle is skipped for it (same exclusion as
+/// `fuzz_structured_tokens`).
+fn starts_with_fill_eol(stream: &[u8]) -> bool {
+    let mut zeros = 0usize;
+    for &byte in stream {
+        for shift in (0..8).rev() {
+            if (byte >> shift) & 1 == 1 {
+                return zeros >= 11;
+            }
+            zeros += 1;
+        }
+    }
+    false
+}
+
 struct HayroCollector {
     rows: Vec<Vec<u32>>,
     max_rows: usize,
@@ -580,7 +602,8 @@ fuzz_target!(|data: &[u8]| {
     let fax_res = decode_fax_transitions(payload, fopts);
     let hayro_res = decode_hayro_transitions(payload, width, height, k, eol, align, eob);
 
-    let hayro_supported = !(k < 0 && eol) && !(eol && align);
+    let hayro_supported =
+        !(k < 0 && eol) && !(eol && align) && (eol || !starts_with_fill_eol(payload));
     if hayro_supported {
         if let (Some(f_rows), Some(h_rows)) = (fax_res, hayro_res) {
             let common = f_rows.len().min(h_rows.len());
